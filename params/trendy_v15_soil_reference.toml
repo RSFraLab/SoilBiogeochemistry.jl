@@ -129,6 +129,13 @@ t_freeze = 273.15             # [K]
 q10_frozen = 1.5
 r0_scale = 0.40
 
+[temperature.pnas_freezing_gate]
+# Jacobs, Geyman & Frankenberg (2026 PNAS Eq. 14): g(T) = max(exp(-3.3), min(1, (T - 273.15) / 5))
+t_freeze = 273.15                   # [K] (0 degC)
+t_full = 278.15                     # [K] (5 degC)
+floor_log = -3.3                    # [-] (Geyman et al. permafrost floor exponent)
+floor_value = 0.036883167401240015  # [-] (exp(-3.3))
+
 [moisture.clm6_log_psi]
 # CTSM SoilBiogeochemDecompCascadeBGCMod.F90:820-850
 psi_min = -2.5       # [MPa]
@@ -191,6 +198,23 @@ gauss_denom = 800.0
 quad_a2 = 0.000371
 quad_a1 = -0.0748
 quad_a0 = 4.13
+
+[moisture.moyano_cubic_wfps]
+# Moyano et al. (2012, Biogeosciences 9, 1173-1182) cubic available-WFPS curve (LPJmL-5.10.0 littersom.c:95-116)
+c0 = 0.04021601
+c1 = 0.71890122
+c2 = 4.26937932
+c3 = -5.00505434
+f_min = 0.0
+f_max = 1.0
+
+[moisture.climaland_diffusive_bell]
+# Separable Davidson et al. (2012) / ClimaLand.jl v1.16.0 pore-water theta_l^3 x Millington-Quirk O2 bell curve
+theta_half = 0.20                   # [m^3 m^-3] (half-saturation liquid water content for substrate film diffusion)
+d_oa = 1.67                         # [-] (Millington-Quirk gas diffusivity prefactor)
+o2_air_fraction = 0.2095            # [-] (atmospheric O2 volume fraction)
+porosity_exponent = 1.3333333333333333 # [-] (Millington-Quirk 4/3 tortuosity exponent)
+km_o2 = 0.00298                     # [m^3 m^-3] (ClimaLand.jl v1.16.0 O2 Michaelis constant)
 
 [oxygen.damm_monod]
 # ClimaLand.jl v1.16.0 toml/default_parameters.toml Millington-Quirk O2 limitation
@@ -299,3 +323,22 @@ input_fractions = [1.0, 0.0, 0.0]
 pool_names = ["soilorgc"]
 base_rates_yr = [0.08]
 input_fractions = [1.0]
+
+[disordered_kinetics.pnas_2026]
+# Jacobs, Geyman & Frankenberg (Dec 2, 2026 PNAS) Disordered Kinetics preset and CRU TS v4.09 ISRaD calibration
+mu_ea_kj_mol = 55.0                 # [kJ mol^-1] (fixed mean activation energy, Eq. 3 & 8)
+sigma_ea_kj_mol = 5.0               # [kJ mol^-1] (canonical activation-energy std dev, Fig. 1 & Eq. 7)
+sigma_ea_cru_fit_kj_mol = 5.253650685926317 # [kJ mol^-1] (primary CRU TS v4.09 + ISRaD MAP fit)
+tau_ref_yr = 11.766183441958892     # [yr] (primary MAP fit reference turnover at mu_Ea and T_ref, Eq. 8)
+tau_ref_prior_yr = 10.0             # [yr] (illustrative prior center in Fig. 1 / paper.toml)
+t_ref_k = 283.15                    # [K] (10 degC reference temperature, Eq. 8)
+n_nodes = 28                        # [-] (Gauss-Hermite quadrature order, Eq. 11)
+d_cm2_yr = 3.1232055166201125       # [cm^2 yr^-1] (depth-uniform SOC diffusivity D, Eq. 12)
+v_ref_mm_yr = 0.12979520793176383   # [mm yr^-1] (reference downward advection velocity v_ref, Eq. 12)
+q10_advection = 1.3                 # [-] (air-temperature Q10 multiplier for advection)
+p_ref_mm_yr = 1000.0                # [mm yr^-1] (reference precipitation rate = 1.0 m yr^-1)
+root_fraction = 0.25                # [-] (belowground root share of mineral-soil input)
+root_efolding_m = 0.25              # [m] (exponential root input e-folding depth)
+npp_input_fraction = 0.2674711069815171 # [-] (mineral-soil carbon input share of MODIS NPP)
+damping_depth_m = 2.0               # [m] (annual soil-temperature harmonic damping depth)
+koven_depth_efolding_m = 0.5        # [m] (Koven et al. 2013 CLM empirical depth suppression z_tau)

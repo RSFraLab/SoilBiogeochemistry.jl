@@ -246,6 +246,46 @@ CenturyWFPSMoisture(;
 ) = CenturyWFPSMoisture(w_opt_pct, gauss_denom, quad_a2, quad_a1, quad_a0)
 
 """
+    DiffusiveBellMoisture(; theta_half=0.20, d_oa=1.67, o2_air_fraction=0.2095,
+        porosity_exponent=4/3, km_o2=0.00298)
+    DiffusiveBellMoisture(theta_half, d_oa, o2_air_fraction, porosity_exponent, km_o2)
+
+Parameterize the smooth unimodal pore-diffusion moisture response derived from Davidson et
+al. (2012) and `ClimaLand.jl` (`co2_parameterizations.jl`): liquid-film substrate diffusion
+``\\theta_{\\mathrm{liq}}^3 / (\\theta_{1/2}^3 + \\theta_{\\mathrm{liq}}^3)`` multiplied by
+Millington–Quirk air-filled pore oxygen limitation
+``D_{oa} f_{\\mathrm{O_2}} \\theta_{\\mathrm{air}}^p / (k_{M,\\mathrm{O_2}} + D_{oa} f_{\\mathrm{O_2}} \\theta_{\\mathrm{air}}^p)``,
+normalized by its unfrozen peak on ``(0, \\theta_{\\mathrm{sat}})`` so ``f_W \\in [0, 1]``
+vanishes at both desiccation (`θ_liq == 0`) and saturation (`θ_air == 0`) without kinks.
+"""
+struct DiffusiveBellMoisture{FT<:Real} <: AbstractMoistureScalar
+    theta_half::FT
+    d_oa::FT
+    o2_air_fraction::FT
+    porosity_exponent::FT
+    km_o2::FT
+    function DiffusiveBellMoisture{FT}(fields::Vararg{Any,5}) where {FT<:Real}
+        m = new{FT}(continuous_fields(FT, DiffusiveBellMoisture{FT}, fields)...)
+        primal_value(m.theta_half) > 0 && primal_value(m.d_oa) > 0 &&
+            primal_value(m.o2_air_fraction) > 0 &&
+            primal_value(m.porosity_exponent) > 0 && primal_value(m.km_o2) > 0 ||
+            throw(ArgumentError("DiffusiveBellMoisture requires strictly positive parameters"))
+        return m
+    end
+end
+DiffusiveBellMoisture(fields::Vararg{Real,5}) =
+    DiffusiveBellMoisture{scalar_type(DiffusiveBellMoisture, fields...)}(fields...)
+function DiffusiveBellMoisture(;
+    theta_half::Real = 0.20,
+    d_oa::Real = oftype(theta_half, 167) / oftype(theta_half, 100),
+    o2_air_fraction::Real = oftype(theta_half, 2095) / oftype(theta_half, 10000),
+    porosity_exponent::Real = oftype(theta_half, 4) / oftype(theta_half, 3),
+    km_o2::Real = oftype(theta_half, 298) / oftype(theta_half, 100000),
+)
+    return DiffusiveBellMoisture(theta_half, d_oa, o2_air_fraction, porosity_exponent, km_o2)
+end
+
+"""
     moisture_scalar(law::AbstractMoistureScalar, env::SoilEnvironment)
 
 Evaluate the dimensionless soil-moisture decomposition modifier `law` for `env`.
@@ -331,6 +371,64 @@ end
         poly = m.quad_a0 + w_pct * (m.quad_a1 + w_pct * m.quad_a2)
         return primal_clamp(poly, zero(poly), one(poly))
     end
+end
+
+function _diffusive_bell_peak(
+    kl::T, ko::T, c::T, p::T, nu::T,
+) where {T<:Real}
+    P = primal_float_type(T)
+    kl_p = primal_value(kl)
+    ko_p = primal_value(ko)
+    c_p = primal_value(c)
+    p_p = primal_value(p)
+    nu_p = primal_value(nu)
+    lo = zero(P)
+    hi = nu_p
+    half_p = inv(P(2))
+    for _ in 1:48
+        mid = half_p * (lo + hi)
+        u_m = nu_p - mid
+        h_m = P(3) * kl_p * u_m * (ko_p + c_p * (u_m ^ p_p)) -
+              p_p * ko_p * mid * (kl_p + mid ^ 3)
+        if h_m > zero(P)
+            lo = mid
+        else
+            hi = mid
+        end
+    end
+    th = T(half_p * (lo + hi))
+    eps_margin = T(eps(P)) * nu
+    for _ in 1:5
+        u = nu - th
+        up = u ^ p
+        th3 = th * th * th
+        h = oftype(th, 3) * kl * u * (ko + c * up) - p * ko * th * (kl + th3)
+        dh = -oftype(th, 3) * kl * (ko + (p + one(p)) * c * up) -
+             p * ko * (kl + oftype(th, 4) * th3)
+        th = primal_clamp(th - h / dh, eps_margin, nu - eps_margin)
+    end
+    u_opt = nu - th
+    th3_opt = th * th * th
+    sup_opt = c * (u_opt ^ p)
+    return (th3_opt / (kl + th3_opt)) * (sup_opt / (ko + sup_opt))
+end
+
+@inline function moisture_scalar(m::DiffusiveBellMoisture, env::SoilEnvironment)
+    require_same_precision(moisture_scalar, m, env)
+    th_l = primal_max(env.theta_liq, zero(env.theta_liq))
+    th_a = air_filled_porosity(env)
+    T = promote_type(typeof(m.theta_half), typeof(th_l), typeof(th_a), typeof(env.theta_sat))
+    (primal_value(th_l) <= 0 || primal_value(th_a) <= 0) && return zero(T)
+    kl = T(m.theta_half * m.theta_half * m.theta_half)
+    ko = T(m.km_o2)
+    c = T(m.d_oa * m.o2_air_fraction)
+    p = T(m.porosity_exponent)
+    nu = T(env.theta_sat)
+    th3 = T(th_l) * T(th_l) * T(th_l)
+    sup = c * (T(th_a) ^ p)
+    raw = (th3 / (kl + th3)) * (sup / (ko + sup))
+    peak = _diffusive_bell_peak(kl, ko, c, p, nu)
+    return primal_clamp(raw / peak, zero(T), one(T))
 end
 
 """

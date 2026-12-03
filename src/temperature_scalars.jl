@@ -297,6 +297,83 @@ PiecewiseSDGVMTempScalar(t_freeze::Real) =
 PiecewiseSDGVMTempScalar(; t_freeze::Real = 273.15) = PiecewiseSDGVMTempScalar(t_freeze)
 
 """
+    FreezingRampGate(; t_freeze=273.15, t_full=t_freeze+5, floor_value=exp(-3.3))
+    FreezingRampGate(t_freeze, t_full, floor_value)
+
+Parameterize the continuous sub-5 °C freezing ramp-and-floor decomposition gate of Jacobs,
+Geyman, & Frankenberg (2026 PNAS, Eq. 14):
+``g(T) = \\max\\big\\{f_{\\mathrm{floor}}, \\min\\big[1, (T - T_{\\mathrm{freeze}}) / (T_{\\mathrm{full}} - T_{\\mathrm{freeze}})\\big]\\big\\}``.
+
+At and below `t_freeze` [K] (and until the linear ramp exceeds `floor_value`), `g(T)`
+evaluates to `floor_value` (`exp(-3.3) ≈ 0.0369` for permafrost decomposition, or `0` for
+advection freeze shutoff), then rises linearly with slope ``(T_{\\mathrm{full}} - T_{\\mathrm{freeze}})^{-1}``
+to reach `1` at `t_full` [K].
+"""
+struct FreezingRampGate{FT<:Real} <: AbstractTemperatureScalar
+    t_freeze::FT
+    t_full::FT
+    floor_value::FT
+    function FreezingRampGate{FT}(fields::Vararg{Any,3}) where {FT<:Real}
+        s = new{FT}(continuous_fields(FT, FreezingRampGate{FT}, fields)...)
+        primal_value(s.t_freeze) > 0 &&
+            primal_value(s.t_full) > primal_value(s.t_freeze) &&
+            0 <= primal_value(s.floor_value) <= 1 ||
+            throw(ArgumentError("FreezingRampGate requires 0 < t_freeze < t_full [K] and floor_value in [0, 1]"))
+        return s
+    end
+end
+FreezingRampGate(fields::Vararg{Real,3}) =
+    FreezingRampGate{scalar_type(FreezingRampGate, fields...)}(fields...)
+function FreezingRampGate(;
+    t_freeze::Real = 273.15,
+    t_full::Real = t_freeze + oftype(t_freeze, 5),
+    floor_value::Real = exp(oftype(t_freeze, -33) / oftype(t_freeze, 10)),
+)
+    return FreezingRampGate(t_freeze, t_full, floor_value)
+end
+
+"""
+    pnas_freezing_gate(::Type{FT}=Float64) where {FT<:Real}
+
+Construct the Jacobs, Geyman, & Frankenberg (2026 PNAS, Eq. 14) decomposition freezing gate
+`FreezingRampGate` in precision `FT` (`t_freeze = 273.15 K`, `t_full = 278.15 K`,
+`floor_value = exp(-3.3)`).
+"""
+function pnas_freezing_gate(::Type{FT} = Float64) where {FT<:Real}
+    is_continuous_scalar(FT) || throw(MethodError(pnas_freezing_gate, (FT,)))
+    P = primal_float_type(FT)
+    return FreezingRampGate(
+        FT(P(27315) / P(100)),
+        FT(P(27815) / P(100)),
+        FT(exp(P(-33) / P(10))),
+    )
+end
+
+"""
+    GatedTempScalar(base, gate)
+    GatedTempScalar(; base, gate)
+
+Multiply an [`AbstractTemperatureScalar`](@ref) `base` by a freeze-gate or envelope
+[`AbstractTemperatureScalar`](@ref) `gate`: ``f_T(T) = f_{\\mathrm{base}}(T) \\cdot f_{\\mathrm{gate}}(T)``.
+"""
+struct GatedTempScalar{
+    B<:AbstractTemperatureScalar,
+    G<:AbstractTemperatureScalar,
+} <: AbstractTemperatureScalar
+    base::B
+    gate::G
+    function GatedTempScalar(base::B, gate::G) where {
+        B<:AbstractTemperatureScalar,
+        G<:AbstractTemperatureScalar,
+    }
+        require_same_precision(GatedTempScalar, base, gate)
+        return new{B,G}(base, gate)
+    end
+end
+GatedTempScalar(; base::AbstractTemperatureScalar, gate::AbstractTemperatureScalar) =
+    GatedTempScalar(base, gate)
+
+"""
     temperature_scalar(law::AbstractTemperatureScalar, temperature::Real)
     temperature_scalar(law::AbstractTemperatureScalar, env::SoilEnvironment, routing=SoilTempRouting())
 
@@ -421,6 +498,107 @@ end
     else
         return T(P(96) / P(100) - (P(10) / P(700)) * (tc - P(40)))
     end
+end
+
+@inline function temperature_scalar(g::FreezingRampGate, temperature::Real)
+    require_same_precision(temperature_scalar, g, temperature)
+    frac = (temperature - g.t_freeze) / (g.t_full - g.t_freeze)
+    val = primal_max(g.floor_value, primal_min(one(frac), frac))
+    return primal_value(temperature) > 0 ? val : oftype(val, NaN)
+end
+
+@inline function temperature_scalar(s::GatedTempScalar, temperature::Real)
+    require_same_precision(temperature_scalar, s, temperature)
+    return temperature_scalar(s.base, temperature) * temperature_scalar(s.gate, temperature)
+end
+
+"""
+    pnas_advection_factor(t_air::Real, precip_m_yr::Real;
+        q10_v=..., t_ref=..., p_ref_m_yr=..., t_freeze=..., t_full=...)
+
+Evaluate the dimensionless downward-advection climate multiplier of Jacobs, Geyman, &
+Frankenberg (2026 PNAS):
+``\\mathrm{clamp}\\big((T_{\\mathrm{air}} - T_{\\mathrm{freeze}})/(T_{\\mathrm{full}} - T_{\\mathrm{freeze}}), 0, 1\\big) \\cdot Q_{10,v}^{(T_{\\mathrm{air}} - T_{\\mathrm{ref}})/10} \\cdot \\max(P, 0) / P_{\\mathrm{ref}}``,
+for `t_air` [K] and precipitation rate `precip_m_yr` [m yr⁻¹] (`1.0 m yr⁻¹ == 1000 mm yr⁻¹`).
+"""
+@inline function pnas_advection_factor(
+    t_air::Real,
+    precip_m_yr::Real;
+    q10_v::Real = oftype(primal_value(t_air), 13) / oftype(primal_value(t_air), 10),
+    t_ref::Real = oftype(primal_value(t_air), 28315) / oftype(primal_value(t_air), 100),
+    p_ref_m_yr::Real = one(primal_value(t_air)),
+    t_freeze::Real = oftype(primal_value(t_air), 27315) / oftype(primal_value(t_air), 100),
+    t_full::Real = oftype(primal_value(t_air), 27815) / oftype(primal_value(t_air), 100),
+)
+    require_same_precision(pnas_advection_factor, t_air, precip_m_yr, q10_v, t_ref, p_ref_m_yr, t_freeze, t_full)
+    primal_value(q10_v) > 0 && primal_value(p_ref_m_yr) > 0 &&
+        primal_value(t_full) > primal_value(t_freeze) && primal_value(t_freeze) > 0 ||
+        throw(ArgumentError("pnas_advection_factor requires positive q10_v, p_ref_m_yr and 0 < t_freeze < t_full"))
+    ten = oftype(q10_v, 10)
+    ramp = primal_clamp((t_air - t_freeze) / (t_full - t_freeze), zero(t_air), one(t_air))
+    q_term = q10_v ^ ((t_air - t_ref) / ten)
+    p_term = primal_max(precip_m_yr, zero(precip_m_yr)) / p_ref_m_yr
+    val = ramp * q_term * p_term
+    return primal_value(t_air) > 0 ? val : oftype(val, NaN)
+end
+
+"""
+    harmonic_soil_temperatures(t_air_cycle::AbstractVector{<:Real}, zc::AbstractVector{<:Real};
+        damping_depth=...)
+
+Compute the `(length(zc), length(t_air_cycle))` matrix of depth-attenuated, phase-lagged
+soil temperatures [K] from the first annual harmonic of `t_air_cycle` [K] at layer center
+depths `zc` [m] (`≥ 0`) with e-folding `damping_depth` [m] (`2.0 m` in Jacobs, Geyman, &
+Frankenberg 2026 PNAS). Custom array axes on `zc` and `t_air_cycle` are preserved.
+"""
+function harmonic_soil_temperatures(
+    t_air_cycle::AbstractVector{<:Real},
+    zc::AbstractVector{<:Real};
+    damping_depth::Real = oftype(primal_value(first(zc)), 2),
+)
+    require_same_precision(harmonic_soil_temperatures, t_air_cycle, zc, damping_depth)
+    isempty(t_air_cycle) && throw(ArgumentError("t_air_cycle must be non-empty"))
+    isempty(zc) && throw(ArgumentError("zc must be non-empty"))
+    primal_value(damping_depth) > 0 || throw(ArgumentError("damping_depth must be positive [m]"))
+    all(z -> primal_value(z) >= 0, zc) || throw(ArgumentError("layer depths zc must be nonnegative [m]"))
+
+    T = promote_type(eltype(t_air_cycle), eltype(zc), typeof(damping_depth))
+    P = primal_float_type(T)
+    m_len = length(t_air_cycle)
+    inv_m = inv(P(m_len))
+    two_pi = P(2) * P(pi)
+    half = inv(P(2))
+
+    t_sum = zero(T)
+    for idx in eachindex(t_air_cycle)
+        t_sum += T(t_air_cycle[idx])
+    end
+    t_bar = t_sum * T(inv_m)
+
+    a1 = zero(T)
+    b1 = zero(T)
+    k = 0
+    for idx in eachindex(t_air_cycle)
+        k += 1
+        dt_k = T(t_air_cycle[idx]) - t_bar
+        theta_k = two_pi * ((P(k) - half) * inv_m)
+        a1 += T(P(2) * inv_m) * dt_k * T(cos(theta_k))
+        b1 += T(P(2) * inv_m) * dt_k * T(sin(theta_k))
+    end
+
+    out = similar(zc, T, (axes(zc, 1), axes(t_air_cycle, 1)))
+    k = 0
+    for m_ax in axes(t_air_cycle, 1)
+        k += 1
+        theta_k = two_pi * ((P(k) - half) * inv_m)
+        for l_ax in axes(zc, 1)
+            lag = T(zc[l_ax]) / T(damping_depth)
+            atten = exp(-lag)
+            phase = theta_k - lag
+            out[l_ax, m_ax] = t_bar + atten * (a1 * cos(phase) + b1 * sin(phase))
+        end
+    end
+    return out
 end
 
 @inline function temperature_scalar(

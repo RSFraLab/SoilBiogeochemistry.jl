@@ -1,28 +1,32 @@
 """
     SoilBiogeochemistry
 
-Provide modular, continuous-scalar (`Float32`, `Float64`, `ForwardDiff.Dual`) process
-models for soil organic carbon dynamics and heterotrophic respiration (`Rh`) across
-sub-daily, seasonal, and centennial timescales:
+Provide modular, continuous-scalar (`Float32`, `Float64`, `BigFloat`, `ForwardDiff.Dual`)
+process models for soil organic carbon dynamics and heterotrophic respiration (`Rh`) across
+sub-daily, seasonal, and millennial timescales:
 
 - Separable environmental rate modifiers ([`AbstractTemperatureScalar`](@ref),
   [`AbstractMoistureScalar`](@ref), [`AbstractOxygenScalar`](@ref), and
-  [`AbstractTemperatureRouting`](@ref)) spanning verified TRENDY v15 formulations;
+  [`AbstractTemperatureRouting`](@ref)) spanning verified TRENDY v15 formulations and the
+  Jacobs, Geyman, & Frankenberg (2026 PNAS) Eq. 14 freezing gate ([`FreezingRampGate`](@ref));
 - Multi-pool compartmental cascades ([`CompartmentalCascade`](@ref): `CENTURY`, `RothC`,
-  `DALEC`, `LPJmL`, `ORCHIDEE`, `Yasso`) with `-expm1` discrete stepping, analytical
+  `DALEC`, `LPJmL`, `ORCHIDEE`, `Yasso`, `CTC`) with `-expm1` discrete stepping, analytical
   equilibria, Floquet seasonal spin-up ([`periodic_steady_state_carbon`](@ref)), and
   mean-age / transit-time / radiocarbon diagnostics;
 - Nonlinear Michaelis–Menten pore-substrate kinetics ([`DAMMSoilModel`](@ref));
 - Conservative 1D Fickian bioturbation/cryoturbation and upwind advection columns
-  ([`VerticalSoilColumn`](@ref));
-- Optional weak-dependency extension bridging `DisorderedKinetics.jl` continuous
-  activation-energy spectra (`DKModel`) and multi-pool skeletons (`DisorderedSoilModel`,
-  `to_disordered_kinetics_model`).
+  ([`VerticalSoilColumn`](@ref)) supporting discrete cascades (with optional Koven
+  `exp(-z / z_tau)` depth suppression) and `DisorderedKinetics` continuous activation-energy
+  spectra with `O(n_p n_l)` tridiagonal depth solvers, Floquet column spin-up, exact
+  matrix-exponential propagation, and bulk vs. respired `Δ¹⁴C(z)` / `Ē_a(z)` profiles;
+- Optional weak-dependency extension bridging `DisorderedKinetics.jl` (`DisorderedSoilModel`,
+  `pnas_dk_model`, `pnas_disordered_soil_model`, `pnas_vertical_soil_column`,
+  `to_disordered_kinetics_model`, `to_disordered_kinetics_column`).
 """
 module SoilBiogeochemistry
 
 import Base.Broadcast: broadcastable
-using LinearAlgebra: I, Tridiagonal
+using LinearAlgebra: Diagonal, I, Tridiagonal
 using TOML: TOML
 
 export SoilEnvironment, air_filled_porosity, water_filled_pore_space,
@@ -31,17 +35,19 @@ export SoilEnvironment, air_filled_porosity, water_filled_pore_space,
 export ConstantTempScalar, Q10TempScalar, ArrheniusTempScalar, PeakedArrheniusTempScalar,
     LloydTaylorTempScalar, TanhQ10TempScalar, CappedExponentialTempScalar,
     ClippedLinearTempScalar, GaussianTempScalar, CominsMcMurtrieTempScalar,
-    PiecewiseSDGVMTempScalar, temperature_scalar
+    PiecewiseSDGVMTempScalar, FreezingRampGate, pnas_freezing_gate, GatedTempScalar,
+    temperature_scalar, pnas_advection_factor, harmonic_soil_temperatures
 
 export NoMoistureScalar, LogMatricPotentialMoisture, QuadraticWFPSMoisture,
     CubicAvailableWFPSMoisture, PiecewiseTentMoisture, ExponentialSaturationMoisture,
     DualMonodMoisture, PrecipitationMoisture, FreezeStepLinearMoisture,
-    CenturyWFPSMoisture, moisture_scalar
+    CenturyWFPSMoisture, DiffusiveBellMoisture, moisture_scalar
 
 export NoOxygenScalar, PrescribedOxygenScalar, PoreSpaceMonodOxygen, oxygen_scalar,
     MultiplicativeModifier, CappedModifier, environmental_modifier
 
-export CompartmentalCascade, npools, compartmental_operator, soil_respiration,
+export CompartmentalCascade, npools, pool_input_fractions, is_diagonal_pool_model,
+    pool_activation_energies, compartmental_operator, soil_respiration,
     step_soil_carbon!, step_soil_carbon, steady_state_carbon,
     periodic_steady_state_carbon, steady_transit_time, steady_mean_age,
     steady_age_amplification, steady_radiocarbon_modern,
@@ -50,17 +56,20 @@ export CompartmentalCascade, npools, compartmental_operator, soil_respiration,
 
 export DAMMSoilModel, damm_max_respiration, has_finite_equilibrium
 
-export VerticalSoilColumn, nlayers, vertical_transport_matrix, column_operator,
-    steady_state_column, step_soil_column!
+export VerticalSoilColumn, nlayers, layer_depth_factors, surface_and_root_input_weights,
+    column_peclet_numbers, vertical_transport_matrix, column_operator, layer_respirations,
+    steady_state_column, step_soil_column!, step_soil_column, exact_step_soil_column,
+    periodic_steady_state_column, column_profile_diagnostics
 
-export DisorderedSoilModel, to_disordered_kinetics_model
+export DisorderedSoilModel, pnas_dk_model, pnas_disordered_soil_model,
+    pnas_vertical_soil_column, to_disordered_kinetics_model, to_disordered_kinetics_column
 
 @static if VERSION >= v"1.11.0-DEV.469"
     eval(Meta.parse("""
     public AbstractSoilScalar, AbstractTemperatureRouting, AbstractTemperatureScalar,
         AbstractMoistureScalar, AbstractOxygenScalar, AbstractRateModifier,
-        AbstractSoilBGCModel, decay_fraction, primal_float_type, primal_value,
-        require_same_precision
+        AbstractSoilBGCModel, decay_fraction, model_scalar_type, primal_float_type,
+        primal_value, require_same_precision
     """))
 end
 
@@ -82,14 +91,44 @@ include("damm_nonlinear.jl")
 include("vertical_column.jl")
 
 """
-    DisorderedSoilModel(dk_model; moisture=NoMoistureScalar(), oxygen=NoOxygenScalar(),
-        routing=SoilTempRouting(), seconds_per_year=31557600.0)
+    DisorderedSoilModel(dk_model; temperature_gate=nothing, moisture=NoMoistureScalar(),
+        oxygen=NoOxygenScalar(), routing=SoilTempRouting(), seconds_per_year=31557600.0)
 
 Couple any `DisorderedKinetics.CompartmentalModel` (such as `DKModel` with `GaussianEa`
-or `GammaEa`, `CenturyModel`, or `CLM5Model`) to `SoilBiogeochemistry` moisture, oxygen,
-and temperature-routing laws. Requires loading `DisorderedKinetics`.
+or `GammaEa`, `CenturyModel`, or `CLM5Model`) to `SoilBiogeochemistry` temperature-gate,
+moisture, oxygen, and temperature-routing laws. Requires loading `DisorderedKinetics`.
 """
 function DisorderedSoilModel end
+
+"""
+    pnas_dk_model(; mu_ea=55.0, sigma_ea=5.0, tau_ref=11.766183441958892,
+        t_ref=283.15, n_nodes=28, gas_constant=8.314462618e-3)
+
+Construct the Jacobs, Geyman, & Frankenberg (2026 PNAS) Gaussian activation-energy
+`DisorderedKinetics.DKModel` (`μ_Ea = 55 kJ mol⁻¹`, `σ_Ea = 5 kJ mol⁻¹`, `T_ref = 283.15 K`,
+`N = 28` Gauss–Hermite quadrature nodes, `τ_ref = 11.766 yr`). Requires loading
+`DisorderedKinetics`.
+"""
+function pnas_dk_model end
+
+"""
+    pnas_disordered_soil_model(::Type{FT}=Float64; <keyword arguments>) where {FT<:Real}
+
+Construct a 0D [`DisorderedSoilModel`](@ref) combining [`pnas_dk_model`](@ref) with the
+PNAS Eq. 14 [`FreezingRampGate`](@ref) (`pnas_freezing_gate(FT)`) and optional `moisture`,
+`oxygen`, and `routing` modifiers. Requires loading `DisorderedKinetics`.
+"""
+function pnas_disordered_soil_model end
+
+"""
+    pnas_vertical_soil_column(::Type{FT}=Float64; <keyword arguments>) where {FT<:Real}
+
+Construct the 1D 2 m [`VerticalSoilColumn`](@ref) of Jacobs, Geyman, & Frankenberg (2026
+PNAS, Eq. 12–14) coupling [`pnas_disordered_soil_model`](@ref) with finite-volume diffusion
+`D`, first-order upwind advection `v`, zero-flux boundaries at `z = 0` and `z = 2 m`, and
+surface-plus-exponential-root inputs `w(z)`. Requires loading `DisorderedKinetics`.
+"""
+function pnas_vertical_soil_column end
 
 """
     to_disordered_kinetics_model(cascade::CompartmentalCascade, env_ref::SoilEnvironment;
@@ -102,5 +141,16 @@ Convert a `SoilBiogeochemistry.CompartmentalCascade` evaluated at reference envi
 `DisorderedKinetics`.
 """
 function to_disordered_kinetics_model end
+
+"""
+    to_disordered_kinetics_column(col::VerticalSoilColumn,
+        layer_envs_ref::AbstractVector{<:SoilEnvironment}; seconds_per_year=31557600.0)
+
+Convert a `VerticalSoilColumn` (without Koven depth suppression) at reference `layer_envs_ref`
+into a `DisorderedKinetics.LayeredModel` (when `advection == 0`) or
+`DisorderedKinetics.AdvectiveLayeredModel` (with annual rates and transport in `[yr⁻¹]`).
+Requires loading `DisorderedKinetics`.
+"""
+function to_disordered_kinetics_column end
 
 end # module SoilBiogeochemistry

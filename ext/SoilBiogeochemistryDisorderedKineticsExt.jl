@@ -1,30 +1,38 @@
 module SoilBiogeochemistryDisorderedKineticsExt
 
-using DisorderedKinetics: DisorderedKinetics, ArrheniusXi, CascadeModel, CenturyArctanXi,
-    CompartmentalModel, ConstantXi, DKModel, ParallelPools, Q10Xi, RothCXi,
-    TemperatureResponse, compartmental_matrix, input_partition, ncompartments
+using DisorderedKinetics: DisorderedKinetics, AbstractLayeredModel, AdvectiveLayeredModel,
+    ArrheniusXi, CascadeModel, CenturyArctanXi, CompartmentalModel, ConstantXi, DKModel,
+    GaussianEa, LayeredModel, ParallelPools, Q10Xi, R_GAS, RothCXi, TemperatureResponse,
+    compartmental_matrix, from_reference, input_partition, ncompartments, node_energies
 import DisorderedKinetics: xi
 using LinearAlgebra: Diagonal, I
-using SoilBiogeochemistry: SoilBiogeochemistry, AbstractSoilBGCModel, AbstractMoistureScalar,
-    AbstractOxygenScalar, AbstractTemperatureRouting, AbstractRateModifier,
-    MultiplicativeModifier, CappedModifier, AirTempRouting, NoMoistureScalar, NoOxygenScalar,
-    SoilTempRouting, TopLayerFreezeGateRouting, SoilEnvironment, CompartmentalCascade,
-    environmental_modifier, moisture_scalar, oxygen_scalar, routed_temperature, decay_fraction,
-    primal_float_type, primal_value, require_same_precision, npools
+using SoilBiogeochemistry: SoilBiogeochemistry, AbstractMoistureScalar, AbstractOxygenScalar,
+    AbstractRateModifier, AbstractSoilBGCModel, AbstractTemperatureRouting,
+    AbstractTemperatureScalar, AirTempRouting, CappedModifier, CompartmentalCascade,
+    ConstantTempScalar, MultiplicativeModifier, NoMoistureScalar, NoOxygenScalar,
+    SoilEnvironment, SoilTempRouting, TopLayerFreezeGateRouting, decay_fraction,
+    environmental_modifier, moisture_scalar, oxygen_scalar, pnas_freezing_gate,
+    primal_float_type, primal_value, require_same_precision, routed_temperature,
+    surface_and_root_input_weights, temperature_scalar
 
-import SoilBiogeochemistry: DisorderedSoilModel, to_disordered_kinetics_model,
-    compartmental_operator, soil_respiration, step_soil_carbon!, step_soil_carbon,
-    steady_state_carbon, periodic_steady_state_carbon, steady_transit_time,
-    steady_mean_age, steady_age_amplification, steady_radiocarbon_modern
+import SoilBiogeochemistry: DisorderedSoilModel, VerticalSoilColumn, compartmental_operator,
+    is_diagonal_pool_model, model_scalar_type, npools, periodic_steady_state_carbon,
+    pnas_disordered_soil_model, pnas_dk_model, pnas_vertical_soil_column,
+    pool_activation_energies, pool_input_fractions, soil_respiration,
+    steady_age_amplification, steady_mean_age, steady_radiocarbon_modern,
+    steady_state_carbon, steady_transit_time, step_soil_carbon, step_soil_carbon!,
+    to_disordered_kinetics_column, to_disordered_kinetics_model
 
 struct DisorderedSoilWrapper{
     M<:CompartmentalModel,
+    TG<:AbstractTemperatureScalar,
     MW<:AbstractMoistureScalar,
     OX<:AbstractOxygenScalar,
     RT<:AbstractTemperatureRouting,
     FT<:Real,
 } <: AbstractSoilBGCModel
     dk_model::M
+    temperature_gate::TG
     moisture::MW
     oxygen::OX
     routing::RT
@@ -33,37 +41,101 @@ end
 
 function DisorderedSoilModel(
     dk_model::CompartmentalModel;
+    temperature_gate::Union{Nothing,AbstractTemperatureScalar} = nothing,
     moisture::AbstractMoistureScalar = NoMoistureScalar(),
     oxygen::AbstractOxygenScalar = NoOxygenScalar(),
     routing::AbstractTemperatureRouting = SoilTempRouting(),
     seconds_per_year::Real = 31557600.0,
 )
+    if dk_model isa AbstractLayeredModel
+        throw(ArgumentError(
+            "LayeredModel / AdvectiveLayeredModel is a 1D column; wrap it with VerticalSoilColumn(layered; ...) instead of DisorderedSoilModel",
+        ))
+    end
     require_same_precision(DisorderedSoilModel, moisture, oxygen, routing, seconds_per_year)
     primal_value(seconds_per_year) > 0 ||
         throw(ArgumentError("seconds_per_year must be positive"))
     FT = typeof(float(seconds_per_year))
-    return DisorderedSoilWrapper{typeof(dk_model),typeof(moisture),typeof(oxygen),typeof(routing),FT}(
-        dk_model, moisture, oxygen, routing, FT(seconds_per_year),
+    t_gate = temperature_gate === nothing ? ConstantTempScalar(one(FT)) : temperature_gate
+    require_same_precision(DisorderedSoilModel, t_gate, seconds_per_year)
+    return DisorderedSoilWrapper{
+        typeof(dk_model),typeof(t_gate),typeof(moisture),typeof(oxygen),typeof(routing),FT,
+    }(
+        dk_model, t_gate, moisture, oxygen, routing, FT(seconds_per_year),
     )
 end
 
-@inline SoilBiogeochemistry.npools(m::DisorderedSoilWrapper) = ncompartments(m.dk_model)
-
-@inline function _abio_scale(m::DisorderedSoilWrapper, env::SoilEnvironment)
-    fw = moisture_scalar(m.moisture, env)
-    fo2 = oxygen_scalar(m.oxygen, env)
-    gate = if m.routing isa TopLayerFreezeGateRouting
-        primal_value(env.t_top_soil) > primal_value(m.routing.t_gate) ? one(fw) : zero(fw)
-    else
-        one(fw)
-    end
-    return (fw * fo2 * gate) / m.seconds_per_year
-end
+@inline model_scalar_type(::DisorderedSoilWrapper{<:Any,<:Any,<:Any,<:Any,<:Any,FT}) where {FT} = FT
+@inline npools(m::DisorderedSoilWrapper) = ncompartments(m.dk_model)
 
 @inline function _input_partition_typed(::Type{P}, dk_model::CompartmentalModel) where {P<:AbstractFloat}
     u_raw = P.(collect(input_partition(dk_model)))
     s = sum(u_raw)
     return s > zero(P) ? (u_raw ./ s) : u_raw
+end
+
+function pool_input_fractions(m::DisorderedSoilWrapper{<:Any,<:Any,<:Any,<:Any,<:Any,FT}) where {FT}
+    P = primal_float_type(FT)
+    return FT.(_input_partition_typed(P, m.dk_model))
+end
+
+function is_diagonal_pool_model(m::DisorderedSoilWrapper)
+    dk = m.dk_model
+    dk isa Union{DKModel,ParallelPools} && return true
+    dk isa CascadeModel && return !dk.transfers
+    return false
+end
+
+function pool_activation_energies(
+    m::DisorderedSoilWrapper{<:Any,<:Any,<:Any,<:Any,<:Any,FT},
+    env::SoilEnvironment,
+) where {FT}
+    require_same_precision(pool_activation_energies, m.seconds_per_year, env)
+    T = promote_type(FT, typeof(env.t_soil))
+    P = primal_float_type(T)
+    dk = m.dk_model
+    if dk isa DKModel
+        return T[T(P(e)) for e in node_energies(dk)]
+    elseif dk isa ParallelPools && dk.energies !== nothing
+        return T[T(P(e)) for e in dk.energies]
+    end
+    B0 = compartmental_operator(m, env)
+    h = P === Float32 ? T(1.0f-2) : (P === Float64 ? T(1.0e-5) : T(P(10) ^ (-12)))
+    t_s = env.t_soil
+    env_p = SoilEnvironment(
+        t_s + h, env.t_air, env.theta_liq, env.theta_ice, env.theta_sat,
+        env.theta_fc, env.theta_wilt, env.psi_mpa, env.precip_rate,
+        env.o2_scalar, env.t_top_soil,
+    )
+    env_m = SoilEnvironment(
+        t_s - h, env.t_air, env.theta_liq, env.theta_ice, env.theta_sat,
+        env.theta_fc, env.theta_wilt, env.psi_mpa, env.precip_rate,
+        env.o2_scalar, env.t_top_soil,
+    )
+    Bp = compartmental_operator(m, env_p)
+    Bm = compartmental_operator(m, env_m)
+    r_kj = T(P(8314462618) / P(1000000000000))
+    rt2 = r_kj * t_s * t_s
+    two_h = h + h
+    n = npools(m)
+    out = Vector{T}(undef, n)
+    @inbounds for j in 1:n
+        kp = B0 isa Diagonal ? -Bp.diag[j] : -Bp[j, j]
+        km = B0 isa Diagonal ? -Bm.diag[j] : -Bm[j, j]
+        if primal_value(kp) > 0 && primal_value(km) > 0
+            out[j] = rt2 * (log(kp) - log(km)) / two_h
+        else
+            out[j] = zero(T)
+        end
+    end
+    return out
+end
+
+@inline function _abio_scale(m::DisorderedSoilWrapper, env::SoilEnvironment)
+    fg = temperature_scalar(m.temperature_gate, env, m.routing)
+    fw = moisture_scalar(m.moisture, env)
+    fo2 = oxygen_scalar(m.oxygen, env)
+    return (fg * fw * fo2) / m.seconds_per_year
 end
 
 @inline _xi_typed(::Type{P}, ::ConstantXi, t_eff) where {P} = one(t_eff)
@@ -140,7 +212,9 @@ function _dk_operator_scaled(dk_model::CompartmentalModel, t_eff, scale, ::Type{
 end
 
 function compartmental_operator(m::DisorderedSoilWrapper, env::SoilEnvironment)
-    require_same_precision(compartmental_operator, m.moisture, m.oxygen, m.routing, m.seconds_per_year, env)
+    require_same_precision(
+        compartmental_operator, m.temperature_gate, m.moisture, m.oxygen, m.routing, m.seconds_per_year, env,
+    )
     t_eff = routed_temperature(m.routing, env)
     scale = _abio_scale(m, env)
     P = primal_float_type(typeof(t_eff * scale))
@@ -185,10 +259,12 @@ function step_soil_carbon!(
     c_curr::AbstractVector{<:Real},
     env::SoilEnvironment,
     litter_flux::Real,
-    dt::Real,
+    dt::Real;
+    depth_factor::Real = one(dt),
 ) where {T<:Real}
-    require_same_precision(step_soil_carbon!, c_next, m.seconds_per_year, c_curr, env, litter_flux, dt)
+    require_same_precision(step_soil_carbon!, c_next, m.seconds_per_year, c_curr, env, litter_flux, dt, depth_factor)
     primal_value(dt) > 0 || throw(ArgumentError("dt must be positive"))
+    primal_value(depth_factor) >= 0 || throw(ArgumentError("depth_factor must be nonnegative"))
     n = npools(m)
     axes(c_next, 1) == axes(c_curr, 1) && length(c_curr) == n ||
         throw(DimensionMismatch("c_next and c_curr must share axes of length $n"))
@@ -201,7 +277,7 @@ function step_soil_carbon!(
         d = B.diag
         rh_mass = zero(T)
         @inbounds for j in 1:n
-            k_j = -d[j]
+            k_j = (-d[j]) * depth_factor
             f_j = decay_fraction(k_j, dt)
             decayed = c_curr[idx[j]] * f_j
             c_next[idx[j]] = T(c_curr[idx[j]] - decayed + u[j] * litter_flux * dt)
@@ -216,19 +292,20 @@ function step_soil_carbon!(
         c_next[idx[i]] = T(c_curr[idx[i]] + u[i] * litter_flux * dt)
     end
     @inbounds for j in 1:n
-        k_j = -B_mat[j, j]
+        k_j_raw = -B_mat[j, j]
+        k_j = k_j_raw * depth_factor
         f_j = decay_fraction(k_j, dt)
         decayed = c_curr[idx[j]] * f_j
         c_next[idx[j]] = T(c_next[idx[j]] - decayed)
-        col_resp = k_j
-        if primal_value(k_j) > 0
+        col_resp = k_j_raw
+        if primal_value(k_j_raw) > 0
             for i in 1:n
                 i == j && continue
-                a_ij = B_mat[i, j] / k_j
+                a_ij = B_mat[i, j] / k_j_raw
                 c_next[idx[i]] = T(c_next[idx[i]] + a_ij * decayed)
                 col_resp -= B_mat[i, j]
             end
-            rh_mass = T(rh_mass + (col_resp / k_j) * decayed)
+            rh_mass = T(rh_mass + (col_resp / k_j_raw) * decayed)
         end
     end
     return c_next, T(rh_mass / dt)
@@ -382,6 +459,150 @@ function steady_radiocarbon_modern(
     return sum(z_rad) / sum(z0)
 end
 
+function pnas_dk_model(;
+    mu_ea::Real = 55.0,
+    sigma_ea::Real = 5.0,
+    tau_ref::Real = 11.766183441958892,
+    t_ref::Real = 283.15,
+    n_nodes::Integer = 28,
+    gas_constant::Real = R_GAS,
+)
+    return from_reference(;
+        pool_turnover = Float64(tau_ref),
+        Tref = Float64(t_ref),
+        dist = GaussianEa(Float64(mu_ea), Float64(sigma_ea)),
+        N = Int(n_nodes),
+        R = Float64(gas_constant),
+    )
+end
+
+function pnas_disordered_soil_model(
+    ::Type{FT} = Float64;
+    mu_ea::Real = 55.0,
+    sigma_ea::Real = 5.0,
+    tau_ref::Real = 11.766183441958892,
+    t_ref::Real = 283.15,
+    n_nodes::Integer = 28,
+    gas_constant::Real = R_GAS,
+    freezing_gate::AbstractTemperatureScalar = pnas_freezing_gate(FT),
+    moisture::AbstractMoistureScalar = NoMoistureScalar(),
+    oxygen::AbstractOxygenScalar = NoOxygenScalar(),
+    routing::AbstractTemperatureRouting = SoilTempRouting(),
+    seconds_per_year::Real = FT(primal_float_type(FT)(31557600)),
+) where {FT<:Real}
+    dk = pnas_dk_model(; mu_ea, sigma_ea, tau_ref, t_ref, n_nodes, gas_constant)
+    return DisorderedSoilModel(
+        dk;
+        temperature_gate = freezing_gate,
+        moisture = moisture,
+        oxygen = oxygen,
+        routing = routing,
+        seconds_per_year = FT(seconds_per_year),
+    )
+end
+
+function VerticalSoilColumn(
+    layered::AbstractLayeredModel;
+    temperature_gate::Union{Nothing,AbstractTemperatureScalar} = nothing,
+    moisture::AbstractMoistureScalar = NoMoistureScalar(),
+    oxygen::AbstractOxygenScalar = NoOxygenScalar(),
+    routing::AbstractTemperatureRouting = SoilTempRouting(),
+    depth_efolding::Union{Nothing,Real} = nothing,
+    seconds_per_year::Real = 31557600.0,
+)
+    require_same_precision(VerticalSoilColumn, moisture, oxygen, routing, seconds_per_year)
+    temperature_gate !== nothing && require_same_precision(VerticalSoilColumn, temperature_gate, seconds_per_year)
+    depth_efolding !== nothing && require_same_precision(VerticalSoilColumn, depth_efolding, seconds_per_year)
+    primal_value(seconds_per_year) > 0 ||
+        throw(ArgumentError("seconds_per_year must be positive"))
+    FT = typeof(float(seconds_per_year))
+    P = primal_float_type(FT)
+    base_soil = DisorderedSoilModel(
+        layered.base;
+        temperature_gate = temperature_gate,
+        moisture = moisture,
+        oxygen = oxygen,
+        routing = routing,
+        seconds_per_year = FT(seconds_per_year),
+    )
+    dz_ft = FT[FT(P(x)) for x in layered.dz]
+    w_ft = FT[FT(P(x)) for x in layered.w]
+    sec = FT(seconds_per_year)
+    d_ft = layered.D isa Real ? (FT(P(layered.D)) / sec) : FT[FT(P(x)) / sec for x in layered.D]
+    v_ft = if layered isa AdvectiveLayeredModel
+        layered.v isa Real ? (FT(P(layered.v)) / sec) : FT[FT(P(x)) / sec for x in layered.v]
+    else
+        zero(FT)
+    end
+    return VerticalSoilColumn(;
+        base = base_soil,
+        dz = dz_ft,
+        diffusivity = d_ft,
+        advection = v_ft,
+        input_weights = w_ft,
+        mix_mask = layered.mix,
+        depth_efolding = depth_efolding,
+    )
+end
+
+function pnas_vertical_soil_column(
+    ::Type{FT} = Float64;
+    dz::AbstractVector{<:Real} = vcat(
+        fill(FT(primal_float_type(FT)(1) / primal_float_type(FT)(10)), 10),
+        fill(FT(primal_float_type(FT)(1) / primal_float_type(FT)(4)), 4),
+    ),
+    mu_ea::Real = 55.0,
+    sigma_ea::Real = 5.0,
+    tau_ref::Real = 11.766183441958892,
+    t_ref::Real = 283.15,
+    n_nodes::Integer = 28,
+    gas_constant::Real = R_GAS,
+    d_cm2_yr::Real = FT(primal_float_type(FT)(31232055166201125) / primal_float_type(FT)(10000000000000000)),
+    v_mm_yr::Real = FT(primal_float_type(FT)(12979520793176383) / primal_float_type(FT)(100000000000000000)),
+    root_fraction::Real = FT(primal_float_type(FT)(1) / primal_float_type(FT)(4)),
+    root_efolding::Real = FT(primal_float_type(FT)(1) / primal_float_type(FT)(4)),
+    freezing_gate::AbstractTemperatureScalar = pnas_freezing_gate(FT),
+    moisture::AbstractMoistureScalar = NoMoistureScalar(),
+    oxygen::AbstractOxygenScalar = NoOxygenScalar(),
+    routing::AbstractTemperatureRouting = SoilTempRouting(),
+    depth_efolding::Union{Nothing,Real} = nothing,
+    seconds_per_year::Real = FT(primal_float_type(FT)(31557600)),
+) where {FT<:Real}
+    require_same_precision(
+        pnas_vertical_soil_column,
+        dz, d_cm2_yr, v_mm_yr, root_fraction, root_efolding,
+        freezing_gate, moisture, oxygen, routing, seconds_per_year,
+    )
+    depth_efolding !== nothing && require_same_precision(pnas_vertical_soil_column, depth_efolding, seconds_per_year)
+    P = primal_float_type(FT)
+    sec = FT(seconds_per_year)
+    base_m = pnas_disordered_soil_model(
+        FT;
+        mu_ea = mu_ea,
+        sigma_ea = sigma_ea,
+        tau_ref = tau_ref,
+        t_ref = t_ref,
+        n_nodes = n_nodes,
+        gas_constant = gas_constant,
+        freezing_gate = freezing_gate,
+        moisture = moisture,
+        oxygen = oxygen,
+        routing = routing,
+        seconds_per_year = sec,
+    )
+    d_m2_s = (FT(d_cm2_yr) * FT(inv(P(10000)))) / sec
+    v_m_s = (FT(v_mm_yr) * FT(inv(P(1000)))) / sec
+    w_in = surface_and_root_input_weights(dz; root_fraction = FT(root_fraction), root_efolding = FT(root_efolding))
+    return VerticalSoilColumn(;
+        base = base_m,
+        dz = dz,
+        diffusivity = d_m2_s,
+        advection = v_m_s,
+        input_weights = collect(w_in),
+        depth_efolding = depth_efolding,
+    )
+end
+
 struct SoilBGCTemperatureXi{M<:AbstractRateModifier,FT<:Real} <: TemperatureResponse
     modifier::M
     env_ref::SoilEnvironment{FT}
@@ -448,6 +669,50 @@ function to_disordered_kinetics_model(
         ConstantXi()
     end
     return CascadeModel(String(name), names, rates_yr, A_mat, u_vec; ξ = xi_resp)
+end
+
+function to_disordered_kinetics_column(
+    col::VerticalSoilColumn,
+    layer_envs_ref::AbstractVector{<:SoilEnvironment};
+    seconds_per_year::Real = 31557600.0,
+)
+    primal_value(seconds_per_year) > 0 ||
+        throw(ArgumentError("seconds_per_year must be positive"))
+    isinf(primal_value(col.depth_efolding)) ||
+        throw(ArgumentError("DisorderedKinetics.AbstractLayeredModel has no empirical depth_efolding; require depth_efolding == Inf"))
+    length(layer_envs_ref) == length(col.dz) ||
+        throw(DimensionMismatch("layer_envs_ref must match column layer count $(length(col.dz))"))
+
+    base_dk = if col.base isa DisorderedSoilWrapper
+        col.base.dk_model
+    elseif col.base isa CompartmentalCascade
+        to_disordered_kinetics_model(col.base, first(layer_envs_ref); seconds_per_year)
+    else
+        throw(ArgumentError("unsupported column base model $(typeof(col.base))"))
+    end
+
+    sec_f64 = Float64(primal_value(seconds_per_year))
+    dz_f64 = Float64[Float64(primal_value(x)) for x in col.dz]
+    w_f64 = Float64[Float64(primal_value(x)) for x in col.input_weights]
+    d_f64 = isempty(col.diffusivity) ? 0.0 : Float64[Float64(primal_value(x)) * sec_f64 for x in col.diffusivity]
+    v_f64 = Float64[Float64(primal_value(x)) * sec_f64 for x in col.advection]
+    if all(iszero, v_f64)
+        return LayeredModel(
+            base_dk;
+            dz = dz_f64,
+            D = d_f64,
+            input_profile = w_f64,
+            mix = col.mix_mask,
+        )
+    end
+    return AdvectiveLayeredModel(
+        base_dk;
+        dz = dz_f64,
+        D = d_f64,
+        v = v_f64,
+        input_profile = w_f64,
+        mix = col.mix_mask,
+    )
 end
 
 end # module SoilBiogeochemistryDisorderedKineticsExt

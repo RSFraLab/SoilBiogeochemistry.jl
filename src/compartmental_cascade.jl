@@ -109,6 +109,80 @@ Return the number of carbon pools in `model`.
 """
 @inline npools(model::CompartmentalCascade) = length(model.base_rates)
 
+"""
+    model_scalar_type(model::AbstractSoilBGCModel)
+
+Return the continuous scalar precision type `FT` parameterizing `model`.
+"""
+@inline model_scalar_type(::CompartmentalCascade{FT}) where {FT} = FT
+
+"""
+    pool_input_fractions(model::AbstractSoilBGCModel)
+
+Return the litter-input partition vector across the compartments of `model` (`sum == 1`).
+"""
+@inline pool_input_fractions(model::CompartmentalCascade) = model.input_fractions
+
+"""
+    is_diagonal_pool_model(model::AbstractSoilBGCModel) -> Bool
+
+Return `true` if compartments in `model` decay in parallel without inter-pool carbon
+transfers (diagonal compartmental matrix), enabling `O(n_p n_l)` decoupled depth-block
+solvers in [`VerticalSoilColumn`](@ref).
+"""
+is_diagonal_pool_model(::AbstractSoilBGCModel) = false
+function is_diagonal_pool_model(model::CompartmentalCascade)
+    ax = axes(model.transfer, 1)
+    @inbounds for j in ax, i in ax
+        i == j && continue
+        iszero(primal_value(model.transfer[i, j])) || return false
+    end
+    return true
+end
+
+"""
+    pool_activation_energies(model::AbstractSoilBGCModel, env::SoilEnvironment)
+
+Return effective activation energies [kJ mol⁻¹] per compartment of `model` at `env`, using
+exact node energies for `DisorderedKinetics.DKModel` and local Arrhenius tangent
+``R T^2 \\partial \\ln k_j / \\partial T`` (`R = 8.314462618e-3 kJ mol⁻¹ K⁻¹`) otherwise.
+"""
+function pool_activation_energies(model::CompartmentalCascade, env::SoilEnvironment)
+    require_same_precision(pool_activation_energies, model, env)
+    B0 = compartmental_operator(model, env)
+    T = eltype(B0)
+    P = primal_float_type(T)
+    h = P === Float32 ? T(1.0f-2) : (P === Float64 ? T(1.0e-5) : T(P(10) ^ (-12)))
+    t_s = env.t_soil
+    env_p = SoilEnvironment(
+        t_s + h, env.t_air, env.theta_liq, env.theta_ice, env.theta_sat,
+        env.theta_fc, env.theta_wilt, env.psi_mpa, env.precip_rate,
+        env.o2_scalar, env.t_top_soil,
+    )
+    env_m = SoilEnvironment(
+        t_s - h, env.t_air, env.theta_liq, env.theta_ice, env.theta_sat,
+        env.theta_fc, env.theta_wilt, env.psi_mpa, env.precip_rate,
+        env.o2_scalar, env.t_top_soil,
+    )
+    Bp = compartmental_operator(model, env_p)
+    Bm = compartmental_operator(model, env_m)
+    r_kj = T(P(8314462618) / P(1000000000000))
+    rt2 = r_kj * t_s * t_s
+    ax = axes(model.base_rates, 1)
+    out = similar(model.base_rates, T)
+    two_h = h + h
+    @inbounds for j in ax
+        kp = -Bp[j, j]
+        km = -Bm[j, j]
+        if primal_value(kp) > 0 && primal_value(km) > 0
+            out[j] = rt2 * (log(kp) - log(km)) / two_h
+        else
+            out[j] = zero(T)
+        end
+    end
+    return out
+end
+
 @inline _pool_modifier(mod::AbstractRateModifier, env::SoilEnvironment, _) =
     environmental_modifier(mod, env)
 @inline _pool_modifier(mods::AbstractVector{<:AbstractRateModifier}, env::SoilEnvironment, j) =
@@ -166,13 +240,14 @@ end
 
 """
     step_soil_carbon!(c_next, model::CompartmentalCascade, c_curr, env::SoilEnvironment,
-        litter_flux, dt) -> (c_next, rh_flux)
+        litter_flux, dt; depth_factor=one(dt)) -> (c_next, rh_flux)
 
 Overwrite `c_next` with updated soil carbon pools [kgC m⁻²] after timestep `dt` [s]
-under `litter_flux` [kgC m⁻² s⁻¹] and return `(c_next, rh_flux)`.
+under `litter_flux` [kgC m⁻² s⁻¹] and optional nonnegative decomposition multiplier
+`depth_factor`, returning `(c_next, rh_flux)`.
 
-Per-pool decay uses `decay_fraction(k_j * xi_j, dt)` (`-expm1`) so passive pools with
-`k * dt ≪ 1` suffer zero subtractive cancellation in `Float32` and mass balance
+Per-pool decay uses `decay_fraction(k_j * xi_j * depth_factor, dt)` (`-expm1`) so passive
+pools with `k * dt ≪ 1` suffer zero subtractive cancellation in `Float32` and mass balance
 `sum(c_next) - sum(c_curr) == (litter_flux - rh_flux) * dt` holds to machine precision.
 """
 function step_soil_carbon!(
@@ -181,10 +256,12 @@ function step_soil_carbon!(
     c_curr::AbstractVector{<:Real},
     env::SoilEnvironment,
     litter_flux::Real,
-    dt::Real,
+    dt::Real;
+    depth_factor::Real = one(dt),
 ) where {T<:Real}
-    require_same_precision(step_soil_carbon!, c_next, model, c_curr, env, litter_flux, dt)
+    require_same_precision(step_soil_carbon!, c_next, model, c_curr, env, litter_flux, dt, depth_factor)
     primal_value(dt) > 0 || throw(ArgumentError("dt must be positive"))
+    primal_value(depth_factor) >= 0 || throw(ArgumentError("depth_factor must be nonnegative"))
     ax = axes(model.base_rates, 1)
     axes(c_next, 1) == ax && axes(c_curr, 1) == ax ||
         throw(DimensionMismatch("c_next and c_curr axes must match model.base_rates axis"))
@@ -193,7 +270,7 @@ function step_soil_carbon!(
         c_next[i] = T(c_curr[i] + model.input_fractions[i] * litter_flux * dt)
     end
     @inbounds for j in ax
-        rate_j = model.base_rates[j] * _pool_modifier(model.modifier, env, j)
+        rate_j = model.base_rates[j] * _pool_modifier(model.modifier, env, j) * depth_factor
         decayed_j = c_curr[j] * decay_fraction(rate_j, dt)
         col_sum = zero(eltype(model.transfer))
         for i in ax

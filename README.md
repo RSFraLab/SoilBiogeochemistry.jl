@@ -11,14 +11,17 @@ extension support for `DisorderedKinetics.jl`.
   - Temperature scalars (`ConstantTempScalar`, `Q10TempScalar`, `ArrheniusTempScalar`,
     `PeakedArrheniusTempScalar`, `LloydTaylorTempScalar`, `TanhQ10TempScalar`,
     `CappedExponentialTempScalar`, `ClippedLinearTempScalar`, `GaussianTempScalar`,
-    `CominsMcMurtrieTempScalar`, `PiecewiseSDGVMTempScalar`) with
-    explicit temperature routing (`SoilTempRouting`, `AirTempRouting`,
-    `TopLayerFreezeGateRouting`).
+    `CominsMcMurtrieTempScalar`, `PiecewiseSDGVMTempScalar`, `FreezingRampGate`,
+    `GatedTempScalar`) with explicit temperature routing (`SoilTempRouting`,
+    `AirTempRouting`, `TopLayerFreezeGateRouting`), PNAS advection climate scaling
+    (`pnas_advection_factor`), and harmonic soil-temperature profiles
+    (`harmonic_soil_temperatures`).
   - Moisture and pore-space oxygen scalars (`NoMoistureScalar`,
     `LogMatricPotentialMoisture`, `QuadraticWFPSMoisture`, `CubicAvailableWFPSMoisture`,
     `PiecewiseTentMoisture`, `ExponentialSaturationMoisture`, `DualMonodMoisture`,
     `PrecipitationMoisture`, `FreezeStepLinearMoisture`, `CenturyWFPSMoisture`,
-    `PoreSpaceMonodOxygen`, `MultiplicativeModifier`, `CappedModifier`).
+    `DiffusiveBellMoisture`, `PoreSpaceMonodOxygen`, `MultiplicativeModifier`,
+    `CappedModifier`).
 - **Compartmental cascades (`CompartmentalCascade`)**:
   - Unifies `CENTURY`, `RothC`, `CASA'`, `CTC`, `Yasso`, `LPJmL`, and `DALEC` topologies
     with `-expm1` discrete stepping, exact steady-state and periodic Floquet equilibria,
@@ -28,14 +31,18 @@ extension support for `DisorderedKinetics.jl`.
   - Davidson et al. (2012) / `ClimaLand.jl` Dual Arrhenius and Michaelis–Menten formulation,
     including analytical detection of saturating equilibrium blow-up (`litter_source ≥ R_max`).
 - **Conservative vertical columns (`VerticalSoilColumn`)**:
-  - 1D Fickian bioturbation/cryoturbation and first-order upwind advection preserving
-    exact column mass conservation (`sum(V; dims=1) == 0`) and nonnegative off-diagonal
-    entries.
+  - 1D Fickian bioturbation/cryoturbation, first-order upwind advection, and optional Koven
+    `exp(-z / z_tau)` depth suppression (`depth_efolding`), supporting both discrete cascades
+    and continuous `DisorderedKinetics` spectra with `O(n_p n_l)` tridiagonal depth solvers,
+    Floquet seasonal spin-up (`periodic_steady_state_column`), exact matrix-exponential
+    propagation (`exact_step_soil_column`), and bulk/respired `Δ¹⁴C(z)` & `Ē_a(z)`
+    diagnostics (`column_profile_diagnostics`).
 - **`DisorderedKinetics.jl` package extension (`SoilBiogeochemistryDisorderedKineticsExt`)**:
-  - Drives any `DisorderedKinetics.CompartmentalModel` (`DKModel` continuous activation-energy
-    spectra, `CenturyModel`, `CLM5Model`, `LayeredModel`) with arbitrary moisture, oxygen,
-    and freeze–thaw forcing (`DisorderedSoilModel`), and exports any `CompartmentalCascade`
-    to `DisorderedKinetics.CascadeModel` (`to_disordered_kinetics_model`).
+  - Drives any `DisorderedKinetics.CompartmentalModel` (`DKModel`, `CenturyModel`,
+    `CLM5Model`) or `AbstractLayeredModel` (`LayeredModel`, `AdvectiveLayeredModel`) with
+    moisture, oxygen, and freeze–thaw forcing (`DisorderedSoilModel`,
+    `pnas_dk_model`, `pnas_disordered_soil_model`, `pnas_vertical_soil_column`), and bridges
+    back via `to_disordered_kinetics_model` and `to_disordered_kinetics_column`.
 
 ## Quickstart
 

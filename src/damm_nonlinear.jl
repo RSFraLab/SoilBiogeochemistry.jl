@@ -44,6 +44,8 @@ DAMMSoilModel(;
     km_substrate, d_oa, o2_fraction, km_o2, depth_efolding,
 )
 
+@inline model_scalar_type(::DAMMSoilModel{FT}) where {FT} = FT
+
 """
     damm_max_respiration(model::DAMMSoilModel, env::SoilEnvironment; depth=zero(env.t_soil))
 
