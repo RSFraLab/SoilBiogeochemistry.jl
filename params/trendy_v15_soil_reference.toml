@@ -1,0 +1,301 @@
+# Reference soil biogeochemistry parameters for TRENDY v15 and ClimaLand.jl comparisons.
+# Every parameter states physical SI or conventional units and source provenance.
+
+[constants]
+seconds_per_year = 31557600.0        # Julian year [s yr^-1] (365.25 * 86400)
+gas_constant = 8.314462618           # Universal gas constant [J mol^-1 K^-1]
+freezing_point = 273.15              # Water freezing point at 1 atm [K]
+radiocarbon_decay_yr = 0.00012096809 # 1 / 8266.64 [yr^-1] (Godwin mean life 8267 yr)
+
+[temperature.clm6_q10]
+# CTSM SoilBiogeochemDecompCascadeBGCMod.F90:791-815
+q10 = 1.5
+t_ref = 298.15       # [K] (25 degC)
+t_freeze = 273.15    # [K]
+q10_frozen = 1.5
+
+[temperature.jules_q10]
+# JULES microbe_jls.F90:215 (l_q10 = .true. verified in TRENDYv15 S3 rhpool.nc; HadCM3LC 282.4 K)
+q10 = 2.0
+t_ref = 282.4        # [K] (9.25 degC)
+t_freeze = 273.15    # [K]
+q10_frozen = 2.0
+
+[temperature.cable_lloyd_taylor]
+# CABLE-POP casa_cnp.F90:856-875 & LPJ-EOSIM littersom.c:20-35 (Lloyd & Taylor 1994)
+e0 = 308.56          # [K]
+t_ref = 283.15       # [K] (10 degC)
+t_0 = 227.13         # [K] (-46.02 degC asymptote)
+t_min = 253.15       # [K] (-20 degC lower clamp in CABLE-POP)
+floor_value = 0.0
+
+[temperature.lpjml_lloyd_taylor]
+# LPJmL-5.10.0 src/soil/littersom.c:37-62 (shifted asymptote -56.02 degC)
+e0 = 308.56          # [K]
+t_ref = 283.15       # [K]
+t_0 = 217.13         # [K] (273.15 - 56.02)
+t_min = 233.15       # [K] (-40 degC shutoff)
+floor_value = 0.0
+
+[temperature.visit_lloyd_taylor]
+# VISIT / VISIT-UT src/soilpro.c:138-152 (0.05 + 0.95 * LT)
+e0 = 308.56          # [K]
+t_ref = 283.15       # [K]
+t_0 = 227.13         # [K]
+t_min = 253.15       # [K]
+floor_value = 0.05
+
+[temperature.classic_tanh_q10]
+# CLASSIC heterotrophicRespirationMod.f90:223-238 (tanhq10 = 2.16, 0.67, 0.075, 28.1; +8.73%/K at 20 C)
+q10_base = 2.16
+q10_amp = 0.67
+t_inflect = 301.26   # [K] (28.1 degC above tfrez = 273.16 K)
+t_width = 13.333333333333334 # [K] (1 / 0.075)
+t_ref = 288.16       # [K] (15 degC above tfrez = 273.16 K)
+t_freeze_gate = 272.16 # [K] (-1 degC step reduction)
+freeze_factor = 0.1
+
+[temperature.orchidee_capped]
+# ORCHIDEE v4.3.1 stomate_soil_carbon_discretization.f90:2552-2570
+log_q10 = 0.69       # ln(1.9937), +7.14%/K below 30 degC
+t_cap = 303.15       # [K] (30 degC hard ceiling)
+cap_value = 1.0
+
+[temperature.casa_clipped_linear]
+# iMAPLE soilbgc.f:181-196 (CASA linear ramp clamped to [0, 30] degC)
+t_low = 273.15       # [K]
+t_high = 303.15      # [K]
+f_low = 0.046
+f_high = 1.0
+
+[temperature.yasso_gaussian]
+# JSBACH / ICON-Land mo_carbon_process.f90:1070-1073
+a1 = 0.095           # [K^-1]
+a2 = 0.0014          # [K^-2]
+t_zero = 273.15      # [K]
+
+[temperature.quincy_peaked]
+# IQJ (ICON-Land + QUINCY) mo_sb_constants.f90:367-372 (Ahrens et al. 2015; Thum et al. 2019; T_opt = 313.15 K)
+activation_energy = 53000.0   # [J mol^-1]
+deactivation_energy = 100000.0 # [J mol^-1]
+entropy = 320.335059          # [J mol^-1 K^-1] (places peak at 313.15 K)
+t_ref = 283.15                # [K]
+gas_constant = 8.314462618
+
+[temperature.lpj_guess_cm]
+# LPJ-GUESS v4.1.1 modules/somdynam.cpp:365-389 (Comins & McMurtrie 1993 + subzero Q10=200.5; +7.55%/K at 20 C)
+c0 = 0.0326
+c1 = 0.00351
+exp_pos = 1.652
+t_max_scale = 41.748
+exp_neg = 7.19
+t_freeze = 273.15             # [K]
+t_min_decomp = 269.15         # [K] (-4 degC subzero cutoff)
+q10_frozen = 200.5
+
+[temperature.sdgvm_eot]
+# SDGVM soil.f:295-318, 1082-1105 (piecewise-linear eot on monthly T_air + 0 C shutoff; +7.60%/K at 20 C)
+t_freeze = 273.15             # [K]
+
+[temperature.gdstem_lloyd_taylor]
+# GDSTEM (TEM) tmcrb_gds.cpp:435-465 (setDQ10LT on T_air, T_ref = 298.15 K, clamped at -40 C; +7.22%/K to air)
+e0 = 308.56                   # [K]
+t_ref = 298.15                # [K]
+t_0 = 227.13                  # [K]
+t_min = 233.15                # [K]
+floor_value = 0.0
+
+[temperature.lpx_bern_lloyd_taylor]
+# LPX-Bern littersom.F group process summary (LPX-Bern/README.md:56; weak heterotrophic E0_hr = 188.5 K)
+e0 = 188.5                    # [K]
+t_ref = 283.15                # [K]
+t_0 = 227.13                  # [K]
+t_min = 233.15                # [K]
+floor_value = 0.0
+
+[temperature.ibis_lloyd_taylor]
+# IBIS-2.6b4 stats.f:371-372, 595-601 (E0 = 344.0 K, base 288.16 K, clamped at 237.13 K; +8.08%/K at 20 C)
+e0 = 344.0                    # [K]
+t_ref = 288.16                # [K]
+t_0 = 227.13                  # [K]
+t_min = 237.13                # [K]
+floor_value = 0.0
+
+[temperature.edv3_q10]
+# EDv3 belowgrnd.cc:588-610 (R0 = 0.40 * 1.5^((T - 25)/10) with top-layer 0 C shutoff gate)
+q10 = 1.5
+t_ref = 298.15                # [K]
+t_freeze = 273.15             # [K]
+q10_frozen = 1.5
+r0_scale = 0.40
+
+[moisture.clm6_log_psi]
+# CTSM SoilBiogeochemDecompCascadeBGCMod.F90:820-850
+psi_min = -2.5       # [MPa]
+psi_max = -0.002     # [MPa]
+
+[moisture.orchidee_quadratic_wfps]
+# ORCHIDEE stomate_soil_carbon_discretization.f90:2595-2609 (vertex at w = 1.091 > 1)
+a2 = -1.1
+a1 = 2.4
+a0 = -0.29
+f_min = 0.25
+f_max = 1.0
+
+[moisture.lpjml_cubic_wfps]
+# LPJmL-5.10.0 src/soil/littersom.c:95-116
+c0 = 0.04021601
+c1 = 0.71890122
+c2 = 4.26937932
+c3 = -5.00505434
+f_min = 0.0
+f_max = 1.0
+
+[moisture.jules_rothc_tent]
+# JULES microbe_jls.F90:155-188
+wilt_min_mult = 1.7
+f_dry = 0.2
+slope_dry = 0.8
+slope_wet = 0.8
+include_ice = true
+
+[moisture.visit_dual_monod]
+# VISIT src/soilpro.c:160-185
+km_water_fc = 0.5
+km_air = 0.05
+w_min = 0.2
+w_amp = 0.8
+a_min = 0.6
+a_amp = 0.4
+
+[moisture.yasso_precip]
+# JSBACH mo_carbon_process.f90:1072
+gamma = 1.21         # [yr m^-1]
+
+[moisture.lpj_eosim_foley]
+# LPJ-EOSIM src/soil/littersom.c:36 (Foley 1995 saturation curve)
+shape = 1.0
+
+[moisture.imaple_freeze_step]
+# iMAPLE soilbgc.f:204-215
+t_freeze = 273.15    # [K]
+frozen_w = 0.01
+opt_w = 0.70
+f_min = 0.01
+f_max = 1.0
+
+[moisture.century_wfps]
+# Friend et al. (1997) / Parton et al. (1993) WFPS curve (LPJ-GUESS somdynam.cpp:400 & IBIS stats.f:560-564)
+w_opt_pct = 60.0
+gauss_denom = 800.0
+quad_a2 = 0.000371
+quad_a1 = -0.0748
+quad_a0 = 4.13
+
+[oxygen.damm_monod]
+# ClimaLand.jl v1.16.0 toml/default_parameters.toml Millington-Quirk O2 limitation
+d_oa = 1.67
+o2_air_fraction = 0.2095
+porosity_exponent = 1.3333333333333333
+km_o2 = 0.00298
+
+[damm.climaland_calibrated]
+# ClimaLand.jl v1.16.0 toml/default_parameters.toml (EKI calibrated #1767)
+v_ref = 1.273e-6            # [kgC m^-3 s^-1] (soilCO2_reference_rate)
+activation_energy = 19800.0 # [J mol^-1] (+2.80%/K at 20 degC)
+t_ref = 288.15              # [K]
+gas_constant = 8.314462618
+p_soluble = 0.024           # [-] (soluble_soil_carbon_fraction)
+d_liq = 3.17                # [-] (soil_C_substrate_diffusivity)
+km_substrate = 0.7          # [kgC m^-3] (michaelis_constant)
+d_oa = 1.67                 # [-] (oxygen_diffusion_coefficient)
+o2_fraction = 0.2095        # [-] (O2_volume_fraction)
+km_o2 = 0.00298             # [m^3 m^-3] (O2_michaelis_constant)
+depth_efolding = 0.5        # [m] (soilCO2_decomposition_efolding_depth)
+
+[damm.climaland_uncalibrated]
+# ClimaLand.jl v1.16.0 toml/uncalibrated_parameters.toml (Davidson et al. 2012 prior)
+v_ref = 4.517e-8            # [kgC m^-3 s^-1] (soilCO2_reference_rate)
+activation_energy = 79000.0 # [J mol^-1] (+11.65%/K at 20 degC)
+t_ref = 288.15              # [K]
+gas_constant = 8.314462618
+p_soluble = 0.024           # [-] (soluble_soil_carbon_fraction)
+d_liq = 3.17                # [-] (soil_C_substrate_diffusivity)
+km_substrate = 0.005        # [kgC m^-3] (michaelis_constant)
+d_oa = 1.67                 # [-] (oxygen_diffusion_coefficient)
+o2_fraction = 0.2095        # [-] (O2_volume_fraction)
+km_o2 = 0.004               # [m^3 m^-3] (O2_michaelis_constant)
+depth_efolding = 0.5        # [m]
+
+[cascades.century_3pool_source]
+# CENTURY somdec.f / prelim.f / fix.100 source-faithful maximum rates (sand=0.5, clay=0.2)
+pool_names = ["active", "slow", "passive"]
+base_rates_yr = [7.3, 0.2, 0.0045] # [yr^-1] (note: active scaled by eftext in builder)
+sand = 0.5
+clay = 0.2
+input_fractions = [0.60, 0.40, 0.0]
+
+[cascades.rothc_4pool]
+# Coleman & Jenkinson (1996) / JULES RothC 4-pool cascade (clay_percent = 23.4)
+pool_names = ["dpm", "rpm", "bio", "hum"]
+base_rates_yr = [10.0, 0.3, 0.66, 0.02]
+clay_percent = 23.4
+dpm_rpm_ratio = 1.44
+
+[cascades.dalec_2pool]
+# CARDAMOM DALEC.A1.C1.D2.F2.H3.P1.029 litter -> som 2-pool cascade
+pool_names = ["litter", "som"]
+base_rates_yr = [1.825, 0.0365]
+humification_fraction = 0.45
+input_fractions = [0.85, 0.15]
+
+[cascades.lpjml_3pool]
+# LPJmL-5.10.0 par/lpjparam.cjson & src/soil/littersom.c:280-289
+pool_names = ["litter", "fast_som", "slow_som"]
+base_rates_yr = [0.3, 0.03, 0.001]
+atmfrac = 0.60
+fastfrac = 0.98
+input_fractions = [1.0, 0.0, 0.0]
+
+[cascades.yasso_5pool]
+# JSBACH / ICON-Land mo_carbon_process.f90:1064-1106 (Tuomi et al. 2011 AWENH chemical pools)
+pool_names = ["acid", "water", "ethanol", "nonsoluble", "humus"]
+base_rates_yr = [0.72, 5.9, 0.28, 0.031, 0.0016]
+a_2_w = 0.99
+w_2_a = 0.48
+w_2_n = 0.015
+e_2_a = 0.01
+e_2_n = 0.95
+n_2_a = 0.83
+n_2_w = 0.01
+n_2_e = 0.02
+awen_2_h = 0.0045
+input_fractions = [0.48, 0.15, 0.08, 0.29, 0.0]
+
+[cascades.e3sm_ctc_8pool]
+# E3SM (ELM) DecompCascadeCNMod.F90:152,558-620 (Thornton & Rosenbloom 2005 / Koven et al. 2013 CTC)
+pool_names = ["litr1", "litr2", "litr3", "cwd", "soil1", "soil2", "soil3", "soil4"]
+base_rates_yr = [439.46, 26.50, 5.1465, 0.365, 26.50, 5.1465, 0.51465, 0.0142857]
+rf_l1s1 = 0.39
+rf_l2s2 = 0.55
+rf_l3s3 = 0.29
+rf_s1s2 = 0.28
+rf_s2s3 = 0.46
+rf_s3s4 = 0.55
+cwd_fcel = 0.76
+cwd_flig = 0.24
+input_fractions = [0.25, 0.50, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+[cascades.lpx_bern_3pool]
+# LPX-Bern littersom.F (LPX-Bern/README.md:56; atmfrac=0.6443, fastfrac=0.9901, ksoil_tune=0.7876)
+pool_names = ["litter", "fast_som", "slow_som"]
+base_rates_yr = [0.3, 0.023628, 0.0007876]
+atmfrac = 0.6443
+fastfrac = 0.9901
+input_fractions = [1.0, 0.0, 0.0]
+
+[cascades.gdstem_1pool]
+# GDSTEM (TEM) tmcrb_gds.cpp:374 single reactive SOILORGC pool (at T_ref = 298.15 K)
+pool_names = ["soilorgc"]
+base_rates_yr = [0.08]
+input_fractions = [1.0]

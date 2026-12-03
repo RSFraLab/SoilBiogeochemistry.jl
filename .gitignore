@@ -1,0 +1,11 @@
+# Manifests are resolved per machine and Julia version.
+/Manifest.toml
+/test/Manifest.toml
+/docs/Manifest.toml
+/docs/build/
+
+# Coverage and profiling artifacts.
+*.jl.cov
+*.jl.*.cov
+*.jl.mem
+.DS_Store
