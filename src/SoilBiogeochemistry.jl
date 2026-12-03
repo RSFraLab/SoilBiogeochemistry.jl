@@ -131,11 +131,12 @@ surface-plus-exponential-root inputs `w(z)`. Requires loading `DisorderedKinetic
 function pnas_vertical_soil_column end
 
 """
-    to_disordered_kinetics_model(cascade::CompartmentalCascade, env_ref::SoilEnvironment;
+    to_disordered_kinetics_model(model::AbstractSoilBGCModel, env_ref::SoilEnvironment;
         seconds_per_year=31557600.0, name="SoilBiogeochemistryCascade")
 
-Convert a `SoilBiogeochemistry.CompartmentalCascade` evaluated at reference environment
-`env_ref` into a `DisorderedKinetics.CascadeModel` (with annual rates `[yr⁻¹]`) so all
+Convert a `CompartmentalCascade` or `DisorderedSoilModel` evaluated at reference environment
+`env_ref` into a `DisorderedKinetics.CompartmentalModel` (with annual rates `[yr⁻¹]`,
+preserving temperature gates, moisture, oxygen, and temperature routing) so all
 `DisorderedKinetics` diagnostics (`mean_age`, `transit_time`, `age_amplification`,
 `fraction_modern`, `radiocarbon_age`, `age_density`) apply directly. Requires loading
 `DisorderedKinetics`.
@@ -146,9 +147,10 @@ function to_disordered_kinetics_model end
     to_disordered_kinetics_column(col::VerticalSoilColumn,
         layer_envs_ref::AbstractVector{<:SoilEnvironment}; seconds_per_year=31557600.0)
 
-Convert a `VerticalSoilColumn` (without Koven depth suppression) at reference `layer_envs_ref`
-into a `DisorderedKinetics.LayeredModel` (when `advection == 0`) or
-`DisorderedKinetics.AdvectiveLayeredModel` (with annual rates and transport in `[yr⁻¹]`).
+Convert a `VerticalSoilColumn` (without Koven depth suppression and with layer-uniform
+moisture/oxygen scaling across `layer_envs_ref`) into a `DisorderedKinetics.LayeredModel`
+(when `advection == 0`) or `DisorderedKinetics.AdvectiveLayeredModel` (with annual rates and
+transport in `[yr⁻¹]`, preserving temperature gates and reference moisture/oxygen).
 Requires loading `DisorderedKinetics`.
 """
 function to_disordered_kinetics_column end

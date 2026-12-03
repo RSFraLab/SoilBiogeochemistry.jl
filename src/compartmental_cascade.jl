@@ -140,6 +140,21 @@ function is_diagonal_pool_model(model::CompartmentalCascade)
     return true
 end
 
+function _thermal_only_rate_pair(mod::AbstractRateModifier, env_p::SoilEnvironment, env_m::SoilEnvironment)
+    if mod isa MultiplicativeModifier && !(mod.moisture isa FreezeStepLinearMoisture)
+        return (
+            temperature_scalar(mod.temperature, env_p, mod.routing),
+            temperature_scalar(mod.temperature, env_m, mod.routing),
+        )
+    elseif mod isa CappedModifier
+        return _thermal_only_rate_pair(mod.base, env_p, env_m)
+    end
+    return (
+        environmental_modifier(mod, env_p),
+        environmental_modifier(mod, env_m),
+    )
+end
+
 """
     pool_activation_energies(model::AbstractSoilBGCModel, env::SoilEnvironment)
 
@@ -149,8 +164,10 @@ exact node energies for `DisorderedKinetics.DKModel` and local Arrhenius tangent
 """
 function pool_activation_energies(model::CompartmentalCascade, env::SoilEnvironment)
     require_same_precision(pool_activation_energies, model, env)
-    B0 = compartmental_operator(model, env)
-    T = eltype(B0)
+    ax = axes(model.base_rates, 1)
+    j0 = first(ax)
+    sample = model.base_rates[j0] * _pool_modifier(model.modifier, env, j0)
+    T = typeof(sample)
     P = primal_float_type(T)
     h = P === Float32 ? T(1.0f-2) : (P === Float64 ? T(1.0e-5) : T(P(10) ^ (-12)))
     t_s = env.t_soil
@@ -164,20 +181,23 @@ function pool_activation_energies(model::CompartmentalCascade, env::SoilEnvironm
         env.theta_fc, env.theta_wilt, env.psi_mpa, env.precip_rate,
         env.o2_scalar, env.t_top_soil,
     )
-    Bp = compartmental_operator(model, env_p)
-    Bm = compartmental_operator(model, env_m)
     r_kj = T(P(8314462618) / P(1000000000000))
     rt2 = r_kj * t_s * t_s
-    ax = axes(model.base_rates, 1)
     out = similar(model.base_rates, T)
     two_h = h + h
     @inbounds for j in ax
-        kp = -Bp[j, j]
-        km = -Bm[j, j]
+        kp = model.base_rates[j] * _pool_modifier(model.modifier, env_p, j)
+        km = model.base_rates[j] * _pool_modifier(model.modifier, env_m, j)
         if primal_value(kp) > 0 && primal_value(km) > 0
             out[j] = rt2 * (log(kp) - log(km)) / two_h
         else
-            out[j] = zero(T)
+            mod_j = model.modifier isa AbstractRateModifier ? model.modifier : model.modifier[j]
+            fp, fm = _thermal_only_rate_pair(mod_j, env_p, env_m)
+            if primal_value(fp) > 0 && primal_value(fm) > 0
+                out[j] = rt2 * (log(fp) - log(fm)) / two_h
+            else
+                out[j] = zero(T)
+            end
         end
     end
     return out
@@ -285,7 +305,7 @@ end
 
 """
     step_soil_carbon(model::CompartmentalCascade, c_curr, env::SoilEnvironment,
-        litter_flux, dt) -> (c_next, rh_flux)
+        litter_flux, dt; depth_factor=one(dt)) -> (c_next, rh_flux)
 
 Non-mutating companion to [`step_soil_carbon!`](@ref) allocating a fresh pool vector
 with the same axes as `c_curr`.
@@ -295,16 +315,17 @@ function step_soil_carbon(
     c_curr::AbstractVector{<:Real},
     env::SoilEnvironment,
     litter_flux::Real,
-    dt::Real,
+    dt::Real;
+    depth_factor::Real = one(dt),
 )
-    require_same_precision(step_soil_carbon, model, c_curr, env, litter_flux, dt)
+    require_same_precision(step_soil_carbon, model, c_curr, env, litter_flux, dt, depth_factor)
     ax = axes(model.base_rates, 1)
     axes(c_curr, 1) == ax || throw(DimensionMismatch("c_curr axis must match model.base_rates axis"))
     j0 = first(ax)
     xi0 = _pool_modifier(model.modifier, env, j0)
-    T = typeof(c_curr[j0] + model.input_fractions[j0] * litter_flux * dt + model.base_rates[j0] * xi0)
+    T = typeof(c_curr[j0] + model.input_fractions[j0] * litter_flux * dt + model.base_rates[j0] * xi0 * depth_factor)
     c_next = similar(c_curr, T)
-    return step_soil_carbon!(c_next, model, c_curr, env, litter_flux, dt)
+    return step_soil_carbon!(c_next, model, c_curr, env, litter_flux, dt; depth_factor)
 end
 
 """

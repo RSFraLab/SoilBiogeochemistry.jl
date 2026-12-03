@@ -472,6 +472,7 @@ function steady_state_column(
     @inbounds for l in 1:nl, p in 1:nb
         rhs[(l - 1) * nb + p] = T(total_litter_flux) * T(col.input_weights[l]) * T(u_base[p])
     end
+    all(x -> iszero(primal_value(x)), rhs) && return zeros(T, nb, nl)
     sol = (-M) \ rhs
     return reshape(sol, nb, nl)
 end
@@ -989,18 +990,9 @@ function column_profile_diagnostics(
     spu_t = T(seconds_per_unit)
     lit_t = T(mean_litter_flux)
 
-    ea_bar = zeros(T, nb, nl)
-    for k in 1:n_steps
-        wk = w_time[k]
-        for l in 1:nl
-            ea_lk = pool_activation_energies(col.base, layer_envs_cycle[r_ax[l], c_ax[k]])
-            ea_idx = collect(eachindex(ea_lk))
-            @inbounds for p in 1:nb
-                ea_bar[p, l] += wk * T(ea_lk[ea_idx[p]])
-            end
-        end
-    end
-
+    ea_num_mat = zeros(T, nb, nl)
+    ea_unw_mat = zeros(T, nb, nl)
+    k_wsum_mat = zeros(T, nb, nl)
     z1_mat = Matrix{T}(undef, nb, nl)
     z2_mat = Matrix{T}(undef, nb, nl)
     zrad_mat = Matrix{T}(undef, nb, nl)
@@ -1011,17 +1003,32 @@ function column_profile_diagnostics(
             wk = w_time[k]
             for l in 1:nl
                 rz_l = _layer_depth_scale(col, T, l)
-                Bl = compartmental_operator(col.base, layer_envs_cycle[r_ax[l], c_ax[k]])
+                env_lk = layer_envs_cycle[r_ax[l], c_ax[k]]
+                ea_lk = pool_activation_energies(col.base, env_lk)
+                ea_idx = collect(eachindex(ea_lk))
+                Bl = compartmental_operator(col.base, env_lk)
                 if Bl isa Diagonal
                     dv = Bl.diag
                     d_idx = collect(eachindex(dv))
                     @inbounds for p in 1:nb
-                        r_resp_mat[p, l] += wk * (-rz_l * T(dv[d_idx[p]]))
+                        k_pl = -rz_l * T(dv[d_idx[p]])
+                        wk_k = wk * k_pl
+                        ea_p = T(ea_lk[ea_idx[p]])
+                        r_resp_mat[p, l] += wk_k
+                        k_wsum_mat[p, l] += wk_k
+                        ea_num_mat[p, l] += wk_k * ea_p
+                        ea_unw_mat[p, l] += wk * ea_p
                     end
                 else
                     ax = collect(axes(Bl, 1))
                     @inbounds for p in 1:nb
-                        r_resp_mat[p, l] += wk * (-rz_l * T(Bl[ax[p], ax[p]]))
+                        k_pl = -rz_l * T(Bl[ax[p], ax[p]])
+                        wk_k = wk * k_pl
+                        ea_p = T(ea_lk[ea_idx[p]])
+                        r_resp_mat[p, l] += wk_k
+                        k_wsum_mat[p, l] += wk_k
+                        ea_num_mat[p, l] += wk_k * ea_p
+                        ea_unw_mat[p, l] += wk * ea_p
                     end
                 end
             end
@@ -1066,11 +1073,20 @@ function column_profile_diagnostics(
             wk = w_time[k]
             for l in 1:nl
                 rz_l = _layer_depth_scale(col, T, l)
-                Bl = compartmental_operator(col.base, layer_envs_cycle[r_ax[l], c_ax[k]])
+                env_lk = layer_envs_cycle[r_ax[l], c_ax[k]]
+                ea_lk = pool_activation_energies(col.base, env_lk)
+                ea_idx = collect(eachindex(ea_lk))
+                Bl = compartmental_operator(col.base, env_lk)
                 b_ax1 = collect(axes(Bl, 1))
                 b_ax2 = collect(axes(Bl, 2))
                 offset = (l - 1) * nb
                 @inbounds for j in 1:nb
+                    k_diag = -rz_l * T(Bl[b_ax1[j], b_ax2[j]])
+                    wk_k = wk * k_diag
+                    ea_j = T(ea_lk[ea_idx[j]])
+                    k_wsum_mat[j, l] += wk_k
+                    ea_num_mat[j, l] += wk_k * ea_j
+                    ea_unw_mat[j, l] += wk * ea_j
                     col_sum = zero(T)
                     for i in 1:nb
                         val = wk * rz_l * T(Bl[b_ax1[i], b_ax2[j]])
@@ -1092,6 +1108,12 @@ function column_profile_diagnostics(
         z1_mat .= reshape(z1_v, nb, nl)
         z2_mat .= reshape(z2_v, nb, nl)
         zrad_mat .= reshape(zr_v, nb, nl)
+    end
+
+    ea_bar = Matrix{T}(undef, nb, nl)
+    @inbounds for l in 1:nl, p in 1:nb
+        ea_bar[p, l] = primal_value(k_wsum_mat[p, l]) > 0 ?
+            (ea_num_mat[p, l] / k_wsum_mat[p, l]) : ea_unw_mat[p, l]
     end
 
     stock_matrix = lit_t .* z1_mat

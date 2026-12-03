@@ -904,5 +904,158 @@ using Test
         @test isapprox(c_1z[1, 1], 2.5 + (0.30 / sec_yr) * 86400.0; rtol = 1e-13)
         @test isapprox(rh_1z, 0.0; atol = 1e-18)
         @test all(iszero, periodic_steady_state_column(col_1lay_zero, reshape([env_10c], 1, 1), [0.0], 86400.0))
+
+        # Regression 1: Non-mutating step_soil_carbon forwards depth_factor, and non-diagonal zero-litter k=0 steady_state_column returns zeros
+        c_df_cas, rh_df_cas = step_soil_carbon(cent_base, [1.0, 2.0, 3.0], env_10c, 0.20 / sec_yr, 86400.0; depth_factor = 0.4)
+        c_df_mut = similar(c_df_cas)
+        _, rh_df_mut = step_soil_carbon!(c_df_mut, cent_base, [1.0, 2.0, 3.0], env_10c, 0.20 / sec_yr, 86400.0; depth_factor = 0.4)
+        @test c_df_cas == c_df_mut && rh_df_cas == rh_df_mut
+        c_df_dk, rh_df_dk = step_soil_carbon(m_pnas, fill(0.1, 28), env_10c, 0.20 / sec_yr, 86400.0; depth_factor = 0.4)
+        c_df_dkm = similar(c_df_dk)
+        _, rh_df_dkm = step_soil_carbon!(c_df_dkm, m_pnas, fill(0.1, 28), env_10c, 0.20 / sec_yr, 86400.0; depth_factor = 0.4)
+        @test c_df_dk == c_df_dkm && rh_df_dk == rh_df_dkm
+        cent_inert = century_3pool_cascade(
+            Float64; sand = 0.5, clay = 0.2, base_rates_yr = [7.3, 0.2, 0.0045],
+            input_fractions = [0.6, 0.4, 0.0], seconds_per_year = sec_yr, modifier = zero_rate_mod,
+        )
+        col_inert_cas = VerticalSoilColumn(; base = cent_inert, dz = [0.5, 0.5], diffusivity = 0.0, advection = 0.0, input_weights = [0.5, 0.5])
+        @test all(iszero, steady_state_column(col_inert_cas, fill(env_10c, 2), 0.0))
+
+        # Regression 2: Rate-weighted seasonal E_a(z) does NOT dilute Q10 cascades toward zero when summer f_W == 0
+        clm_dry_base = DisorderedSoilModel(
+            CLM5Model(; vintage = :ctsm6, ξ = Q10Xi(1.5; Tref = 298.15));
+            moisture = LogMatricPotentialMoisture(-2.5, -0.002),
+            seconds_per_year = sec_yr,
+        )
+        col_clm_dry = VerticalSoilColumn(;
+            base = clm_dry_base, dz = [0.1, 0.9, 1.0], diffusivity = 3.0e-4 / sec_yr,
+            advection = 1.0e-4 / sec_yr, input_weights = [0.5, 0.4, 0.1], depth_efolding = 0.5,
+        )
+        envs_dry_cyc = [
+            SoilEnvironment(;
+                t_soil = 286.15, theta_liq = (l == 1 && m in 6:9) ? 0.05 : 0.28,
+                theta_sat = 0.45, theta_fc = 0.30, theta_wilt = 0.09,
+                psi_mpa = (l == 1 && m in 6:9) ? -3.0 : -0.05,
+            ) for l in 1:3, m in 1:12
+        ]
+        diag_clm_dry = column_profile_diagnostics(
+            col_clm_dry, envs_dry_cyc, 0.30 / sec_yr;
+            lambda_decay = lam_s, seconds_per_unit = sec_yr,
+        )
+        expected_ea_q15 = (R_GAS * 286.15^2) * (log(1.5) / 10.0)
+        @test isapprox(diag_clm_dry.mean_ea_stock[1], expected_ea_q15; rtol = 1e-4)
+        @test isapprox(diag_clm_dry.mean_ea_stock[3], expected_ea_q15; rtol = 1e-4)
+        @test abs(diag_clm_dry.mean_ea_stock[3] - diag_clm_dry.mean_ea_stock[1]) < 1.0e-3
+
+        # Regression 3: to_disordered_kinetics_model & to_disordered_kinetics_column preserve Eq. 14 gate & moisture at sub-5 C
+        m_pnas_bell = pnas_disordered_soil_model(Float64; moisture = DiffusiveBellMoisture(), seconds_per_year = sec_yr)
+        t_sub5 = [270.15 - 0.5 * (z / 2.0) for z in pnas_col.zc]
+        envs_sub5_unif = [
+            SoilEnvironment(;
+                t_soil = t_sub5[l], theta_liq = 0.12, theta_sat = 0.45,
+                theta_fc = 0.30, theta_wilt = 0.09, psi_mpa = -0.30,
+            ) for l in eachindex(t_sub5)
+        ]
+        dk_mod_sub5 = to_disordered_kinetics_model(m_pnas_bell, envs_sub5_unif[1]; seconds_per_year = sec_yr)
+        @test isapprox(mean_age(dk_mod_sub5, t_sub5[1]), steady_mean_age(m_pnas_bell, envs_sub5_unif[1]; seconds_per_unit = sec_yr); rtol = 1e-12)
+        @test isapprox(fraction_modern(dk_mod_sub5, t_sub5[1]), steady_radiocarbon_modern(m_pnas_bell, envs_sub5_unif[1], lam_s); rtol = 1e-12)
+
+        col_pnas_bell = pnas_vertical_soil_column(Float64; moisture = DiffusiveBellMoisture(), seconds_per_year = sec_yr)
+        diag_sub5 = column_profile_diagnostics(
+            col_pnas_bell, envs_sub5_unif, 0.30 / sec_yr;
+            lambda_decay = lam_s, seconds_per_unit = sec_yr,
+        )
+        dk_col_sub5 = to_disordered_kinetics_column(col_pnas_bell, envs_sub5_unif; seconds_per_year = sec_yr)
+        @test isapprox(layer_mean_age(dk_col_sub5, t_sub5), diag_sub5.layer_mean_age; rtol = 1e-7)
+        @test isapprox(layer_fraction_modern(dk_col_sub5, t_sub5), diag_sub5.bulk_f14c; rtol = 1e-10)
+
+        envs_sub5_nonunif = [
+            SoilEnvironment(;
+                t_soil = t_sub5[l], theta_liq = 0.10 + 0.01 * l, theta_sat = 0.45,
+                theta_fc = 0.30, theta_wilt = 0.09, psi_mpa = -0.30,
+            ) for l in eachindex(t_sub5)
+        ]
+        @test_throws ArgumentError to_disordered_kinetics_column(col_pnas_bell, envs_sub5_nonunif; seconds_per_year = sec_yr)
+
+        # Regression 4: ForwardDiff 1st & 2nd derivatives wrt ALL 8 PNAS kinetic/transport/root/depth parameters vs BigFloat
+        function pnas_col_objective(theta)
+            mu_e, sig_e, tau_r, d_cm2, v_mm, r_frac, r_ef, z_t = theta
+            P_t = SoilBiogeochemistry.primal_float_type(eltype(theta))
+            sec_t = P_t(31557600)
+            dz_t = P_t[P_t(2) / P_t(10), P_t(8) / P_t(10), one(P_t)]
+            col_t = pnas_vertical_soil_column(
+                P_t;
+                dz = dz_t, mu_ea = mu_e, sigma_ea = sig_e, tau_ref = tau_r,
+                n_nodes = 12, d_cm2_yr = d_cm2, v_mm_yr = v_mm,
+                root_fraction = r_frac, root_efolding = r_ef, depth_efolding = z_t,
+                seconds_per_year = sec_t,
+            )
+            envs_t = [
+                SoilEnvironment(;
+                    t_soil = P_t(285) - P_t(l), theta_liq = P_t(28) / P_t(100),
+                    theta_sat = P_t(45) / P_t(100), theta_fc = P_t(30) / P_t(100),
+                    theta_wilt = P_t(9) / P_t(100), psi_mpa = -P_t(5) / P_t(100),
+                ) for l in 1:3
+            ]
+            dg_t = column_profile_diagnostics(
+                col_t, envs_t, P_t(3) / (P_t(10) * sec_t);
+                lambda_decay = (P_t(12096809) / P_t(100000000000)) / sec_t,
+                seconds_per_unit = sec_t,
+            )
+            return dg_t.sub1m_stock + P_t(1) / P_t(10) * dg_t.age_amplification + dg_t.mean_ea_stock[3]
+        end
+        th0 = [55.0, 5.0, 11.5, 3.1, 0.14, 0.25, 0.25, 0.6]
+        g_pnas = ForwardDiff.gradient(pnas_col_objective, th0)
+        H_pnas = ForwardDiff.hessian(pnas_col_objective, th0)
+        setprecision(BigFloat, 256) do
+            th_b = BigFloat[
+                BigFloat(55), BigFloat(5), BigFloat(23) / BigFloat(2),
+                BigFloat(31) / BigFloat(10), BigFloat(14) / BigFloat(100),
+                BigFloat(1) / BigFloat(4), BigFloat(1) / BigFloat(4), BigFloat(6) / BigFloat(10),
+            ]
+            hb_p = BigFloat(10) ^ (-12)
+            for i in eachindex(th0)
+                tp = copy(th_b); tp[i] += hb_p
+                tm = copy(th_b); tm[i] -= hb_p
+                df_b = Float64((pnas_col_objective(tp) - pnas_col_objective(tm)) / (2 * hb_p))
+                d2f_b = Float64((pnas_col_objective(tp) - 2 * pnas_col_objective(th_b) + pnas_col_objective(tm)) / (hb_p^2))
+                @test isapprox(g_pnas[i], df_b; rtol = 1e-9, atol = 1e-11)
+                @test isapprox(H_pnas[i, i], d2f_b; rtol = 1e-7, atol = 1e-9)
+            end
+
+            # Full 256-bit BigFloat Gauss-Hermite accuracy check (N = 60 => rel err < 1e-35)
+            sec_b = BigFloat(31557600)
+            m_b60 = pnas_disordered_soil_model(BigFloat; n_nodes = 60, seconds_per_year = sec_b)
+            env_b10 = SoilEnvironment(;
+                t_soil = BigFloat(28315) / BigFloat(100), theta_liq = BigFloat(3) / BigFloat(10),
+                theta_sat = BigFloat(45) / BigFloat(100), theta_fc = BigFloat(3) / BigFloat(10),
+                theta_wilt = BigFloat(1) / BigFloat(10), psi_mpa = -BigFloat(5) / BigFloat(100),
+            )
+            r_b = BigFloat(8314462618) / BigFloat(1000000000000)
+            amp_exact_b = exp((BigFloat(5) / (r_b * (BigFloat(28315) / BigFloat(100))))^2)
+            @test abs(steady_age_amplification(m_b60, env_b10) - amp_exact_b) / amp_exact_b < BigFloat(10)^(-35)
+        end
+
+        # Regression 5: Pure-advection (D == 0, Pe == Inf) downward (v > 0) and upward (v < 0) conservation & AD
+        for v_dir in (1.0e-3 / sec_yr, -1.0e-3 / sec_yr)
+            col_pe_inf = VerticalSoilColumn(;
+                base = m_pnas, dz = [0.1, 0.2, 0.3, 0.4], diffusivity = 0.0,
+                advection = v_dir, input_weights = [0.4, 0.3, 0.2, 0.1],
+            )
+            @test all(isinf, column_peclet_numbers(col_pe_inf))
+            envs_4 = fill(env_10c, 4)
+            c_pe_ss = steady_state_column(col_pe_inf, envs_4, 0.30 / sec_yr)
+            @test isapprox(soil_respiration(col_pe_inf, c_pe_ss, envs_4), 0.30 / sec_yr; rtol = 1e-12)
+            d_pe_ad = ForwardDiff.derivative(
+                sv -> steady_state_column(col_pe_inf, [
+                    SoilEnvironment(;
+                        t_soil = 286.15 - l, theta_liq = 0.28, theta_sat = 0.45,
+                        theta_fc = 0.30, theta_wilt = 0.09, psi_mpa = -0.04,
+                    ) for l in 1:4
+                ], 0.30 / sec_yr; advection_scale = sv)[4, 4],
+                1.0,
+            )
+            @test isfinite(d_pe_ad)
+        end
     end
 end
