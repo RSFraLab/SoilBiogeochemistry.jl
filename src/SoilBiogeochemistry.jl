@@ -26,7 +26,8 @@ sub-daily, seasonal, and millennial timescales:
 module SoilBiogeochemistry
 
 import Base.Broadcast: broadcastable
-using LinearAlgebra: Diagonal, I, Tridiagonal
+using LinearAlgebra: Diagonal, I, LAPACKException, SingularException, Tridiagonal,
+    ZeroPivotException
 using TOML: TOML
 
 export SoilEnvironment, air_filled_porosity, water_filled_pore_space,
@@ -68,8 +69,9 @@ export DisorderedSoilModel, pnas_dk_model, pnas_disordered_soil_model,
     eval(Meta.parse("""
     public AbstractSoilScalar, AbstractTemperatureRouting, AbstractTemperatureScalar,
         AbstractMoistureScalar, AbstractOxygenScalar, AbstractRateModifier,
-        AbstractSoilBGCModel, decay_fraction, model_scalar_type, primal_float_type,
-        primal_value, require_same_precision
+        AbstractSoilBGCModel, decay_fraction, expm_affine_operators, expm_affine_step,
+        is_exact_zero_scalar, is_finite_scalar, model_scalar_type, phi1_decay,
+        primal_float_type, primal_value, require_same_precision
     """))
 end
 
@@ -96,18 +98,26 @@ include("vertical_column.jl")
 
 Couple any `DisorderedKinetics.CompartmentalModel` (such as `DKModel` with `GaussianEa`
 or `GammaEa`, `CenturyModel`, or `CLM5Model`) to `SoilBiogeochemistry` temperature-gate,
-moisture, oxygen, and temperature-routing laws. Requires loading `DisorderedKinetics`.
+moisture, oxygen, and temperature-routing laws. Pool vectors have native 1-based axes
+`Base.OneTo(npools(model))`, so `steady_state_carbon` and `periodic_steady_state_carbon`
+return 1-based `Vector`s. Requires loading `DisorderedKinetics`.
 """
 function DisorderedSoilModel end
 
 """
-    pnas_dk_model(; mu_ea=55.0, sigma_ea=5.0, tau_ref=11.766183441958892,
+    pnas_dk_model(; preset=:canonical, mu_ea=..., sigma_ea=..., tau_ref=...,
         t_ref=283.15, n_nodes=28, gas_constant=8.314462618e-3)
 
-Construct the Jacobs, Geyman, & Frankenberg (2026 PNAS) Gaussian activation-energy
-`DisorderedKinetics.DKModel` (`μ_Ea = 55 kJ mol⁻¹`, `σ_Ea = 5 kJ mol⁻¹`, `T_ref = 283.15 K`,
-`N = 28` Gauss–Hermite quadrature nodes, `τ_ref = 11.766 yr`). Requires loading
-`DisorderedKinetics`.
+Construct a Jacobs, Geyman, & Frankenberg (2026 PNAS) Gaussian activation-energy
+`DisorderedKinetics.DKModel` (`N = 28` Gauss–Hermite quadrature nodes at `T_ref = 283.15 K`).
+Supported `preset` symbols are `:canonical` (default backward-compatible hybrid pairing
+illustrative `σ_Ea = 5 kJ mol⁻¹` with global-fit `τ_ref = 11.766183441958892 yr`),
+`:illustration` (`μ_Ea = 55`, `σ_Ea = 5 kJ mol⁻¹`, `τ_ref = 10 yr`),
+`:cru_global_fit` (`σ_Ea = 5.253650685926317 kJ mol⁻¹`, `τ_ref = 11.766183441958892 yr`),
+and `:blodgett_cru_fit` (`σ_Ea = 5.283381381643809 kJ mol⁻¹`,
+`τ_ref = 11.102237529245388 yr`). Use `:cru_global_fit` or `:blodgett_cru_fit` for
+calibrated manuscript fits. Explicit keyword values override the selected preset.
+Requires loading `DisorderedKinetics`.
 """
 function pnas_dk_model end
 
@@ -121,12 +131,19 @@ PNAS Eq. 14 [`FreezingRampGate`](@ref) (`pnas_freezing_gate(FT)`) and optional `
 function pnas_disordered_soil_model end
 
 """
-    pnas_vertical_soil_column(::Type{FT}=Float64; <keyword arguments>) where {FT<:Real}
+    pnas_vertical_soil_column(::Type{FT}=Float64; preset=:canonical,
+        bottom_boundary=:closed, <keyword arguments>) where {FT<:Real}
 
 Construct the 1D 2 m [`VerticalSoilColumn`](@ref) of Jacobs, Geyman, & Frankenberg (2026
 PNAS, Eq. 12–14) coupling [`pnas_disordered_soil_model`](@ref) with finite-volume diffusion
-`D`, first-order upwind advection `v`, zero-flux boundaries at `z = 0` and `z = 2 m`, and
-surface-plus-exponential-root inputs `w(z)`. Requires loading `DisorderedKinetics`.
+`D` (`d_cm2_yr` [cm² yr⁻¹]), first-order upwind advection `v` (`v_mm_yr` [mm yr⁻¹]),
+zero-flux top boundary, `bottom_boundary` (`:closed` or `:free_drainage`, with optional
+`bottom_advection` override in SI `[m s⁻¹]`, defaulting to `v`), and surface-plus-exponential-root
+inputs `w(z)`. Select `preset` from `:canonical` (hybrid default), `:illustration` (0D
+illustration kinetics with global-fit transport), `:cru_global_fit` (climate-unscaled
+`v_ref = 0.12979520793176383 mm yr⁻¹`), or `:blodgett_cru_fit` (site-effective
+`v = 1.4335533897789736 mm yr⁻¹`, not scaled again by `pnas_advection_factor`).
+Requires loading `DisorderedKinetics`.
 """
 function pnas_vertical_soil_column end
 

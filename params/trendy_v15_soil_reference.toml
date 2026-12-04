@@ -22,20 +22,22 @@ t_freeze = 273.15    # [K]
 q10_frozen = 2.0
 
 [temperature.cable_lloyd_taylor]
-# CABLE-POP casa_cnp.F90:856-875 & LPJ-EOSIM littersom.c:20-35 (Lloyd & Taylor 1994)
+# CABLE-POP casa_cnp.F90:929-935 & LPJ-EOSIM littersom.c:20-35 (Lloyd & Taylor 1994)
 e0 = 308.56          # [K]
 t_ref = 283.15       # [K] (10 degC)
 t_0 = 227.13         # [K] (-46.02 degC asymptote)
 t_min = 253.15       # [K] (-20 degC lower clamp in CABLE-POP)
 floor_value = 0.0
+strict_cutoff = false
 
 [temperature.lpjml_lloyd_taylor]
-# LPJmL-5.10.0 src/soil/littersom.c:37-62 (shifted asymptote -56.02 degC)
+# LPJmL-5.10.0 src/soil/temp_response.c:28-34 & par/lpjparam.cjson:59-62 (shifted asymptote -56.02 degC, strict shutoff below -40 degC)
 e0 = 308.56          # [K]
 t_ref = 283.15       # [K]
 t_0 = 217.13         # [K] (273.15 - 56.02)
-t_min = 233.15       # [K] (-40 degC shutoff)
+t_min = 233.15       # [K] (-40 degC strict shutoff threshold)
 floor_value = 0.0
+strict_cutoff = true
 
 [temperature.visit_lloyd_taylor]
 # VISIT / VISIT-UT src/soilpro.c:138-152 (0.05 + 0.95 * LT)
@@ -44,6 +46,7 @@ t_ref = 283.15       # [K]
 t_0 = 227.13         # [K]
 t_min = 253.15       # [K]
 floor_value = 0.05
+strict_cutoff = false
 
 [temperature.classic_tanh_q10]
 # CLASSIC heterotrophicRespirationMod.f90:223-238 (tanhq10 = 2.16, 0.67, 0.075, 28.1; +8.73%/K at 20 C)
@@ -104,6 +107,7 @@ t_ref = 298.15                # [K]
 t_0 = 227.13                  # [K]
 t_min = 233.15                # [K]
 floor_value = 0.0
+strict_cutoff = false
 
 [temperature.lpx_bern_lloyd_taylor]
 # LPX-Bern littersom.F group process summary (LPX-Bern/README.md:56; weak heterotrophic E0_hr = 188.5 K)
@@ -112,6 +116,7 @@ t_ref = 283.15                # [K]
 t_0 = 227.13                  # [K]
 t_min = 233.15                # [K]
 floor_value = 0.0
+strict_cutoff = false
 
 [temperature.ibis_lloyd_taylor]
 # IBIS-2.6b4 stats.f:371-372, 595-601 (E0 = 344.0 K, base 288.16 K, clamped at 237.13 K; +8.08%/K at 20 C)
@@ -120,6 +125,7 @@ t_ref = 288.16                # [K]
 t_0 = 227.13                  # [K]
 t_min = 237.13                # [K]
 floor_value = 0.0
+strict_cutoff = false
 
 [temperature.edv3_q10]
 # EDv3 belowgrnd.cc:588-610 (R0 = 0.40 * 1.5^((T - 25)/10) with top-layer 0 C shutoff gate)
@@ -325,7 +331,7 @@ base_rates_yr = [0.08]
 input_fractions = [1.0]
 
 [disordered_kinetics.pnas_2026]
-# Jacobs, Geyman & Frankenberg (Dec 2, 2026 PNAS) Disordered Kinetics preset and CRU TS v4.09 ISRaD calibration
+# Jacobs, Geyman & Frankenberg (Dec 2, 2026 PNAS) canonical preset (sigma_Ea = 5.0 kJ mol^-1 paired with primary CRU MAP fit tau_ref/D/v_ref)
 mu_ea_kj_mol = 55.0                 # [kJ mol^-1] (fixed mean activation energy, Eq. 3 & 8)
 sigma_ea_kj_mol = 5.0               # [kJ mol^-1] (canonical activation-energy std dev, Fig. 1 & Eq. 7)
 sigma_ea_cru_fit_kj_mol = 5.253650685926317 # [kJ mol^-1] (primary CRU TS v4.09 + ISRaD MAP fit)
@@ -342,3 +348,38 @@ root_efolding_m = 0.25              # [m] (exponential root input e-folding dept
 npp_input_fraction = 0.2674711069815171 # [-] (mineral-soil carbon input share of MODIS NPP)
 damping_depth_m = 2.0               # [m] (annual soil-temperature harmonic damping depth)
 koven_depth_efolding_m = 0.5        # [m] (Koven et al. 2013 CLM empirical depth suppression z_tau)
+
+[disordered_kinetics.pnas_2026_illustration]
+# DisorderedKinetics.jl/analysis/paper/paper.toml [illustration] (Fig. 1 schematic parameters)
+mu_ea_kj_mol = 55.0                 # [kJ mol^-1]
+sigma_ea_kj_mol = 5.0               # [kJ mol^-1]
+tau_ref_yr = 10.0                   # [yr]
+t_ref_k = 283.15                    # [K]
+n_nodes = 28                        # [-]
+
+[disordered_kinetics.pnas_2026_cru_global_fit]
+# DisorderedKinetics.jl/analysis/paper/manuscript-fit.txt (primary CRU TS v4.09 + ISRaD global MAP fit)
+mu_ea_kj_mol = 55.0                 # [kJ mol^-1]
+sigma_ea_kj_mol = 5.253650685926317 # [kJ mol^-1]
+tau_ref_yr = 11.766183441958892     # [yr]
+t_ref_k = 283.15                    # [K]
+n_nodes = 28                        # [-]
+d_cm2_yr = 3.1232055166201125       # [cm^2 yr^-1]
+v_ref_mm_yr = 0.12979520793176383   # [mm yr^-1]
+q10_advection = 1.3                 # [-]
+p_ref_mm_yr = 1000.0                # [mm yr^-1]
+root_fraction = 0.25                # [-]
+root_efolding_m = 0.25              # [m]
+npp_input_fraction = 0.2674711069815171 # [-]
+
+[disordered_kinetics.pnas_2026_blodgett_cru_fit]
+# DisorderedKinetics.jl/output/paper-cru/fit/blodgett.txt (site-level Blodgett CRU deeproots_advection fit)
+mu_ea_kj_mol = 55.0                 # [kJ mol^-1]
+sigma_ea_kj_mol = 5.283381381643809 # [kJ mol^-1]
+tau_ref_yr = 11.102237529245388     # [yr]
+t_ref_k = 283.15                    # [K]
+n_nodes = 28                        # [-]
+d_cm2_yr = 3.152289835720066        # [cm^2 yr^-1]
+v_mm_yr = 1.4335533897789736        # [mm yr^-1] (site-effective downward advection velocity)
+root_fraction = 0.25                # [-]
+root_efolding_m = 1.0               # [m] (Blodgett deep-root e-folding depth)

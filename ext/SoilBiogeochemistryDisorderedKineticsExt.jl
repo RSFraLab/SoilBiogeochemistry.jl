@@ -6,15 +6,185 @@ using DisorderedKinetics: DisorderedKinetics, AbstractLayeredModel, AdvectiveLay
     from_reference, gausshermite
 import DisorderedKinetics: compartmental_matrix, input_partition, labels, ncompartments,
     node_energies, xi
-using LinearAlgebra: Diagonal, I
+using LinearAlgebra: Diagonal, I, LAPACKException, SingularException, ZeroPivotException
 using SoilBiogeochemistry: SoilBiogeochemistry, AbstractMoistureScalar, AbstractOxygenScalar,
     AbstractRateModifier, AbstractSoilBGCModel, AbstractTemperatureRouting,
     AbstractTemperatureScalar, AirTempRouting, CappedModifier, CompartmentalCascade,
     ConstantTempScalar, MultiplicativeModifier, NoMoistureScalar, NoOxygenScalar,
     SoilEnvironment, SoilTempRouting, TopLayerFreezeGateRouting, decay_fraction,
-    environmental_modifier, moisture_scalar, oxygen_scalar, pnas_freezing_gate,
-    primal_float_type, primal_value, require_same_precision, routed_temperature,
+    environmental_modifier, expm_affine_operators, expm_affine_step, is_exact_zero_scalar,
+    is_finite_scalar, moisture_scalar, oxygen_scalar, phi1_decay, pnas_freezing_gate,
+    primal_float_type,
+    primal_value, require_same_precision, routed_temperature,
     surface_and_root_input_weights, temperature_scalar
+
+const _expm_step_operators = expm_affine_operators
+const _expm_step_state = expm_affine_step
+const _is_exact_zero_scalar = is_exact_zero_scalar
+const _phi1_decay = phi1_decay
+
+@inline _primal_max(a::Real, b::Real) =
+    (T = promote_type(typeof(a), typeof(b)); primal_value(a) >= primal_value(b) ? T(a) : T(b))
+
+@inline function _root_array(a::AbstractArray)
+    p = parent(a)
+    while p !== a
+        a = p
+        p = parent(a)
+    end
+    return a
+end
+
+@inline function _work_scalar_type(::Type{T}) where {T<:Real}
+    primal_float_type(T) === Float32 || return T
+    W = promote_type(T, Float64)
+    return isconcretetype(W) ? W : T
+end
+
+@inline function _arrays_may_alias(a::AbstractArray, b::AbstractArray)
+    a === b && return true
+    ra = _root_array(a)
+    rb = _root_array(b)
+    ra === rb && return true
+    if ra isa Array && rb isa Array
+        na = UInt(sizeof(ra))
+        nb = UInt(sizeof(rb))
+        (iszero(na) || iszero(nb)) && return false
+        return GC.@preserve ra rb begin
+            pa = UInt(pointer(ra))
+            pb = UInt(pointer(rb))
+            pa >= pb ? (pa - pb < nb) : (pb - pa < na)
+        end
+    end
+    return false
+end
+
+function _to_onebased_vector(v::AbstractVector{T}) where {T}
+    out = Vector{T}(undef, length(v))
+    for (k, i) in enumerate(eachindex(v))
+        @inbounds out[k] = v[i]
+    end
+    return out
+end
+
+function _to_onebased_matrix(A::AbstractMatrix{T}) where {T}
+    m, n = size(A)
+    out = Matrix{T}(undef, m, n)
+    for (cj, j) in enumerate(axes(A, 2)), (ci, i) in enumerate(axes(A, 1))
+        @inbounds out[ci, cj] = A[i, j]
+    end
+    return out
+end
+
+function _to_onebased_matrix(::Type{T}, A::AbstractMatrix) where {T}
+    m, n = size(A)
+    out = Matrix{T}(undef, m, n)
+    for (cj, j) in enumerate(axes(A, 2)), (ci, i) in enumerate(axes(A, 1))
+        @inbounds out[ci, cj] = T(A[i, j])
+    end
+    return out
+end
+
+function _safe_linear_solve(A, rhs, msg::AbstractString)
+    sol = try
+        A \ rhs
+    catch err
+        if err isa SingularException || err isa ZeroPivotException || err isa LAPACKException
+            throw(DomainError(A, msg))
+        end
+        rethrow()
+    end
+    all(is_finite_scalar, sol) || throw(DomainError(A, msg))
+    return sol
+end
+
+@inline function _phi1_and_complement(k::Real, dt::Real)
+    x = k * dt
+    T = typeof(x)
+    P = primal_float_type(T)
+    xp = abs(primal_value(x))
+    if xp > P(1) / P(4)
+        em = expm1(-x)
+        phi1 = (-em) / x
+        om = xp >= one(P) ? (one(T) - phi1) : (x + em) / x
+        return phi1, om
+    end
+    term = x / T(P(2))
+    acc = term
+    n_lim = P === Float32 ? 8 : (P === Float64 ? 15 : 256)
+    tol = eps(P)
+    extra = 0
+    for m in 1:n_lim
+        term = -(term * x) / T(P(m + 2))
+        acc += term
+        if P !== Float32 && P !== Float64
+            tp = abs(primal_value(term))
+            if m >= 6 && (iszero(tp) || tp <= tol * max(abs(primal_value(acc)), one(P)))
+                extra += 1
+                extra >= 4 && break
+            end
+        end
+    end
+    return one(T) - acc, acc
+end
+
+@inline _modifier_routing(m::MultiplicativeModifier) = m.routing
+@inline _modifier_routing(m::CappedModifier) = _modifier_routing(m.base)
+@inline _modifier_routing(::AbstractRateModifier) = SoilTempRouting()
+
+@inline function _env_at_temperature(env::SoilEnvironment, routing::AbstractTemperatureRouting, T_val)
+    z = zero(T_val)
+    if routing isa AirTempRouting
+        return SoilEnvironment(
+            env.t_soil + z, T_val + zero(env.t_air), env.theta_liq + z, env.theta_ice + z,
+            env.theta_sat + z, env.theta_fc + z, env.theta_wilt + z, env.psi_mpa + z,
+            env.precip_rate + z, env.o2_scalar + z, env.t_top_soil + z,
+        )
+    elseif routing isa TopLayerFreezeGateRouting
+        return SoilEnvironment(
+            T_val + zero(env.t_soil), env.t_air + z, env.theta_liq + z, env.theta_ice + z,
+            env.theta_sat + z, env.theta_fc + z, env.theta_wilt + z, env.psi_mpa + z,
+            env.precip_rate + z, env.o2_scalar + z, T_val + zero(env.t_top_soil),
+        )
+    end
+    return SoilEnvironment(
+        T_val + zero(env.t_soil), env.t_air + z, env.theta_liq + z, env.theta_ice + z,
+        env.theta_sat + z, env.theta_fc + z, env.theta_wilt + z, env.psi_mpa + z,
+        env.precip_rate + z, env.o2_scalar + z, env.t_top_soil + z,
+    )
+end
+
+@inline function _perturb_routed_env(env::SoilEnvironment, routing::AbstractTemperatureRouting, dh)
+    z = zero(dh)
+    if routing isa AirTempRouting
+        return SoilEnvironment(
+            env.t_soil + z, env.t_air + dh, env.theta_liq + z, env.theta_ice + z,
+            env.theta_sat + z, env.theta_fc + z, env.theta_wilt + z, env.psi_mpa + z,
+            env.precip_rate + z, env.o2_scalar + z, env.t_top_soil + z,
+        )
+    elseif routing isa TopLayerFreezeGateRouting
+        return SoilEnvironment(
+            env.t_soil + dh, env.t_air + z, env.theta_liq + z, env.theta_ice + z,
+            env.theta_sat + z, env.theta_fc + z, env.theta_wilt + z, env.psi_mpa + z,
+            env.precip_rate + z, env.o2_scalar + z, env.t_top_soil + dh,
+        )
+    end
+    return SoilEnvironment(
+        env.t_soil + dh, env.t_air + z, env.theta_liq + z, env.theta_ice + z,
+        env.theta_sat + z, env.theta_fc + z, env.theta_wilt + z, env.psi_mpa + z,
+        env.precip_rate + z, env.o2_scalar + z, env.t_top_soil + z,
+    )
+end
+
+@inline function _safe_temp_step(::Type{T}, env::SoilEnvironment, routing::AbstractTemperatureRouting) where {T<:Real}
+    P = primal_float_type(T)
+    h_base = P === Float32 ? P(1.0f-2) : (P === Float64 ? P(1.0e-5) : cbrt(eps(P)))
+    h_lim = primal_value(routed_temperature(routing, env)) / P(4)
+    if routing isa TopLayerFreezeGateRouting
+        h_lim = min(h_lim, primal_value(env.t_top_soil) / P(4))
+    end
+    return T(min(h_base, h_lim))
+end
 
 import SoilBiogeochemistry: DisorderedSoilModel, VerticalSoilColumn, compartmental_operator,
     is_diagonal_pool_model, model_scalar_type, npools, periodic_steady_state_carbon,
@@ -110,8 +280,8 @@ function DisorderedSoilModel(
         ))
     end
     require_same_precision(DisorderedSoilModel, moisture, oxygen, routing, seconds_per_year)
-    primal_value(seconds_per_year) > 0 ||
-        throw(ArgumentError("seconds_per_year must be positive"))
+    (is_finite_scalar(seconds_per_year) && primal_value(seconds_per_year) > 0) ||
+        throw(ArgumentError("seconds_per_year must be finite and positive"))
     FT = typeof(float(seconds_per_year))
     P = primal_float_type(FT)
     t_gate = temperature_gate === nothing ? ConstantTempScalar(one(FT)) : temperature_gate
@@ -173,50 +343,77 @@ end
 
 function pool_activation_energies(
     m::DisorderedSoilWrapper{<:Any,<:Any,<:Any,<:Any,<:Any,FT},
-    env::SoilEnvironment,
+    env::SoilEnvironment;
+    include_gate::Bool = false,
 ) where {FT}
     require_same_precision(pool_activation_energies, m.seconds_per_year, env)
-    T = promote_type(FT, typeof(env.t_soil))
+    t_routed = routed_temperature(m.routing, env)
+    abio_0 = _abio_scale(m, env)
+    T = promote_type(FT, typeof(env.t_soil), typeof(t_routed), typeof(abio_0), typeof(m.gas_constant))
     P = primal_float_type(T)
-    if m.node_ea !== nothing
+    t_eff = T(t_routed)
+    h = _safe_temp_step(T, env, m.routing)
+    two_h = h + h
+    r_kj = m.log_prefactor !== nothing ? T(m.gas_constant) : T(P(8314462618) / P(1000000000000))
+    rt2 = r_kj * t_eff * t_eff
+    n = npools(m)
+
+    if m.node_ea !== nothing && !include_gate
         return T[T(e) for e in m.node_ea]
     end
-    B0 = compartmental_operator(m, env)
-    h = P === Float32 ? T(1.0f-2) : (P === Float64 ? T(1.0e-5) : T(P(10) ^ (-12)))
-    t_s = env.t_soil
-    env_p = SoilEnvironment(
-        t_s + h, env.t_air, env.theta_liq, env.theta_ice, env.theta_sat,
-        env.theta_fc, env.theta_wilt, env.psi_mpa, env.precip_rate,
-        env.o2_scalar, env.t_top_soil,
-    )
-    env_m = SoilEnvironment(
-        t_s - h, env.t_air, env.theta_liq, env.theta_ice, env.theta_sat,
-        env.theta_fc, env.theta_wilt, env.psi_mpa, env.precip_rate,
-        env.o2_scalar, env.t_top_soil,
-    )
+    if m.log_prefactor !== nothing && m.node_ea !== nothing
+        env_p = _perturb_routed_env(env, m.routing, h)
+        env_m = _perturb_routed_env(env, m.routing, -h)
+        ab_p = _abio_scale(m, env_p)
+        ab_m = _abio_scale(m, env_m)
+        if primal_value(ab_p) > 0 && primal_value(ab_m) > 0
+            ea_gate = T(rt2 * (log(ab_p) - log(ab_m)) / two_h)
+            return T[T(e) + ea_gate for e in m.node_ea]
+        end
+        fg_p = temperature_scalar(m.temperature_gate, env_p, m.routing)
+        fg_m = temperature_scalar(m.temperature_gate, env_m, m.routing)
+        if primal_value(fg_p) > 0 && primal_value(fg_m) > 0
+            ea_gate = T(rt2 * (log(fg_p) - log(fg_m)) / two_h)
+            return T[T(e) + ea_gate for e in m.node_ea]
+        end
+        return zeros(T, n)
+    end
+
+    inv_sec = inv(m.seconds_per_year)
+    if !include_gate
+        Bp_raw = _dk_operator_scaled(m.dk_model, t_eff + h, inv_sec, P)
+        Bm_raw = _dk_operator_scaled(m.dk_model, t_eff - h, inv_sec, P)
+        out = Vector{T}(undef, n)
+        @inbounds for j in 1:n
+            kp = Bp_raw isa Diagonal ? -Bp_raw.diag[j] : -Bp_raw[j, j]
+            km = Bm_raw isa Diagonal ? -Bm_raw.diag[j] : -Bm_raw[j, j]
+            out[j] = (primal_value(kp) > 0 && primal_value(km) > 0) ?
+                T(rt2 * (log(kp) - log(km)) / two_h) : zero(T)
+        end
+        return out
+    end
+
+    env_p = _perturb_routed_env(env, m.routing, h)
+    env_m = _perturb_routed_env(env, m.routing, -h)
     Bp = compartmental_operator(m, env_p)
     Bm = compartmental_operator(m, env_m)
     t_eff_p = routed_temperature(m.routing, env_p)
     t_eff_m = routed_temperature(m.routing, env_m)
-    fg_p = temperature_scalar(m.temperature_gate, env_p, m.routing) / m.seconds_per_year
-    fg_m = temperature_scalar(m.temperature_gate, env_m, m.routing) / m.seconds_per_year
+    fg_p = temperature_scalar(m.temperature_gate, env_p, m.routing) * inv_sec
+    fg_m = temperature_scalar(m.temperature_gate, env_m, m.routing) * inv_sec
     Bp_th = _dk_operator_scaled(m.dk_model, t_eff_p, fg_p, P)
     Bm_th = _dk_operator_scaled(m.dk_model, t_eff_m, fg_m, P)
-    r_kj = T(P(8314462618) / P(1000000000000))
-    rt2 = r_kj * t_s * t_s
-    two_h = h + h
-    n = npools(m)
     out = Vector{T}(undef, n)
     @inbounds for j in 1:n
-        kp = B0 isa Diagonal ? -Bp.diag[j] : -Bp[j, j]
-        km = B0 isa Diagonal ? -Bm.diag[j] : -Bm[j, j]
+        kp = Bp isa Diagonal ? -Bp.diag[j] : -Bp[j, j]
+        km = Bm isa Diagonal ? -Bm.diag[j] : -Bm[j, j]
         if primal_value(kp) > 0 && primal_value(km) > 0
-            out[j] = rt2 * (log(kp) - log(km)) / two_h
+            out[j] = T(rt2 * (log(kp) - log(km)) / two_h)
         else
             kp_t = Bp_th isa Diagonal ? -Bp_th.diag[j] : -Bp_th[j, j]
             km_t = Bm_th isa Diagonal ? -Bm_th.diag[j] : -Bm_th[j, j]
             if primal_value(kp_t) > 0 && primal_value(km_t) > 0
-                out[j] = rt2 * (log(kp_t) - log(km_t)) / two_h
+                out[j] = T(rt2 * (log(kp_t) - log(km_t)) / two_h)
             else
                 out[j] = zero(T)
             end
@@ -238,32 +435,42 @@ end
 @inline _xi_typed(::Type{P}, r::Q10Xi, t_eff) where {P} =
     P(r.q10) ^ ((t_eff - P(r.Tref)) / P(10))
 
+@inline function _cast_precision(::Type{P}, ref, val) where {P<:AbstractFloat}
+    V = typeof(val)
+    primal_float_type(V) === P && return val
+    (val isa AbstractFloat || val isa Integer) && return P(val)
+    return convert(typeof(ref), val)
+end
+
 @inline function _catanf_typed(::Type{P}, tc) where {P}
     pi_p = P(pi)
-    raw = P(11.75) + (P(29.7) / pi_p) * atan(pi_p * P(0.031) * (tc - P(15.4)))
-    floor_val = P(0.01) * (P(11.75) + (P(29.7) / pi_p) * atan(pi_p * P(0.031) * (P(30.0) - P(15.4))))
+    c1 = P(1175) / P(100)
+    c2 = P(297) / P(10)
+    c3 = P(31) / P(1000)
+    c4 = P(154) / P(10)
+    raw = c1 + (c2 / pi_p) * atan(pi_p * c3 * (tc - c4))
+    floor_val = (P(1) / P(100)) * (c1 + (c2 / pi_p) * atan(pi_p * c3 * (P(30) - c4)))
     return primal_value(raw) >= primal_value(floor_val) ? raw : oftype(raw, floor_val)
 end
 
-@inline _xi_typed(::Type{P}, r::CenturyArctanXi, t_eff) where {P} =
-    _catanf_typed(P, t_eff - P(273.15)) / _catanf_typed(P, P(r.Tref) - P(273.15))
-
-@inline function _rothc_typed(::Type{P}, tc) where {P}
-    primal_value(tc) < P(-5.0) && return zero(tc)
-    return P(47.91) / (one(tc) + exp(P(106.06) / (tc + P(18.27))))
+@inline function _xi_typed(::Type{P}, r::CenturyArctanXi, t_eff) where {P}
+    t0 = P(27315) / P(100)
+    return _catanf_typed(P, t_eff - t0) / _catanf_typed(P, P(r.Tref) - t0)
 end
 
-@inline _xi_typed(::Type{P}, r::RothCXi, t_eff) where {P} =
-    _rothc_typed(P, t_eff - P(273.15)) / _rothc_typed(P, P(r.Tref) - P(273.15))
+@inline function _rothc_typed(::Type{P}, tc) where {P}
+    primal_value(tc) < P(-5) && return zero(tc)
+    return (P(4791) / P(100)) / (one(tc) + exp((P(10606) / P(100)) / (tc + P(1827) / P(100))))
+end
+
+@inline function _xi_typed(::Type{P}, r::RothCXi, t_eff) where {P}
+    t0 = P(27315) / P(100)
+    return _rothc_typed(P, t_eff - t0) / _rothc_typed(P, P(r.Tref) - t0)
+end
 
 @inline function _xi_typed(::Type{P}, r::TemperatureResponse, t_eff) where {P}
-    P === Float64 && return xi(r, t_eff)
-    t_eff isa AbstractFloat && return P(xi(r, Float64(t_eff)))
-    t0 = Float64(primal_value(t_eff))
-    dt_dual = t_eff - P(primal_value(t_eff))
-    h = 1.0e-6
-    df = (xi(r, t0 + h) - xi(r, t0 - h)) / (2.0 * h)
-    return P(xi(r, t0)) + P(df) * dt_dual
+    val = xi(r, t_eff)
+    return _cast_precision(P, t_eff, val)
 end
 
 function _dk_operator_scaled(dk_model::DKModel, t_eff, scale, ::Type{P}) where {P<:AbstractFloat}
@@ -283,26 +490,12 @@ function _dk_operator_scaled(dk_model::CascadeModel, t_eff, scale, ::Type{P}) wh
 end
 
 function _dk_operator_scaled(dk_model::CompartmentalModel, t_eff, scale, ::Type{P}) where {P<:AbstractFloat}
-    if P === Float64
-        return compartmental_matrix(dk_model, t_eff) .* scale
-    elseif t_eff isa AbstractFloat
-        B_yr = compartmental_matrix(dk_model, Float64(t_eff))
-        return B_yr isa Diagonal ? Diagonal(P.(B_yr.diag) .* scale) : P.(B_yr) .* scale
-    else
-        t0 = Float64(primal_value(t_eff))
-        dt_dual = t_eff - P(primal_value(t_eff))
-        h = 1.0e-6
-        B0 = compartmental_matrix(dk_model, t0)
-        Bp = compartmental_matrix(dk_model, t0 + h)
-        Bm = compartmental_matrix(dk_model, t0 - h)
-        if B0 isa Diagonal
-            dB = (Bp.diag .- Bm.diag) ./ (2.0 * h)
-            return Diagonal((P.(B0.diag) .+ P.(dB) .* dt_dual) .* scale)
-        else
-            dB = (Matrix(Bp) .- Matrix(Bm)) ./ (2.0 * h)
-            return (P.(Matrix(B0)) .+ P.(dB) .* dt_dual) .* scale
-        end
+    B_yr = compartmental_matrix(dk_model, t_eff)
+    if B_yr isa Diagonal
+        return Diagonal(map(x -> _cast_precision(P, t_eff, x) * scale, B_yr.diag))
     end
+    B_mat = _to_onebased_matrix(B_yr)
+    return map(x -> _cast_precision(P, t_eff, x) * scale, B_mat)
 end
 
 function compartmental_operator(m::DisorderedSoilWrapper, env::SoilEnvironment)
@@ -338,7 +531,7 @@ function soil_respiration(
         end
         return s
     end
-    B_mat = Matrix(B)
+    B_mat = _to_onebased_matrix(B)
     n = size(B_mat, 1)
     p_idx = collect(eachindex(pools))
     s = zero(promote_type(eltype(B_mat), eltype(pools)))
@@ -347,7 +540,7 @@ function soil_respiration(
         for i in 1:n
             col_sum += B_mat[i, j]
         end
-        s += (-col_sum) * pools[p_idx[j]]
+        s += _primal_max(-col_sum, zero(col_sum)) * pools[p_idx[j]]
     end
     return s
 end
@@ -367,46 +560,49 @@ function step_soil_carbon!(
     n = npools(m)
     axes(c_next, 1) == axes(c_curr, 1) && length(c_curr) == n ||
         throw(DimensionMismatch("c_next and c_curr must share axes of length $n"))
+    _arrays_may_alias(c_next, c_curr) && (c_curr = copy(c_curr))
     u = m.input_weights
     B = compartmental_operator(m, env)
-    idx = collect(axes(c_next, 1))
+    ax = axes(c_next, 1)
 
     if B isa Diagonal
         d = B.diag
         rh_mass = zero(T)
-        @inbounds for j in 1:n
-            k_j = (-d[j]) * depth_factor
+        for (j, i_ax) in enumerate(ax)
+            @inbounds k_j = (-d[j]) * depth_factor
             f_j = decay_fraction(k_j, dt)
-            decayed = c_curr[idx[j]] * f_j
-            c_next[idx[j]] = T(c_curr[idx[j]] - decayed + u[j] * litter_flux * dt)
-            rh_mass = T(rh_mass + decayed)
+            phi1_j, om_phi1_j = _phi1_and_complement(k_j, dt)
+            @inbounds c_j = c_curr[i_ax]
+            decayed = c_j * f_j
+            @inbounds in_j = u[j] * litter_flux * dt
+            @inbounds c_next[i_ax] = T(c_j - decayed + in_j * phi1_j)
+            rh_mass = T(rh_mass + decayed + in_j * om_phi1_j)
         end
         return c_next, T(rh_mass / dt)
     end
 
-    B_mat = Matrix(B)
-    rh_mass = zero(T)
-    @inbounds for i in 1:n
-        c_next[idx[i]] = T(c_curr[idx[i]] + u[i] * litter_flux * dt)
-    end
-    @inbounds for j in 1:n
-        k_j_raw = -B_mat[j, j]
-        k_j = k_j_raw * depth_factor
-        f_j = decay_fraction(k_j, dt)
-        decayed = c_curr[idx[j]] * f_j
-        c_next[idx[j]] = T(c_next[idx[j]] - decayed)
-        col_resp = k_j_raw
-        if primal_value(k_j_raw) > 0
-            for i in 1:n
-                i == j && continue
-                a_ij = B_mat[i, j] / k_j_raw
-                c_next[idx[i]] = T(c_next[idx[i]] + a_ij * decayed)
-                col_resp -= B_mat[i, j]
-            end
-            rh_mass = T(rh_mass + (col_resp / k_j_raw) * decayed)
+    B_raw = _to_onebased_matrix(B)
+    B_mat = Matrix{T}(undef, n, n)
+    r_resp = Vector{T}(undef, n)
+    c0_vec = Vector{T}(undef, n)
+    j_vec = Vector{T}(undef, n)
+    df_t = T(depth_factor)
+    for (j, i_ax) in enumerate(ax)
+        @inbounds c0_vec[j] = T(c_curr[i_ax])
+        @inbounds j_vec[j] = T(u[j] * litter_flux)
+        col_sum = zero(T)
+        @inbounds for i in 1:n
+            val = T(B_raw[i, j]) * df_t
+            B_mat[i, j] = val
+            col_sum += val
         end
+        @inbounds r_resp[j] = _primal_max(-col_sum, zero(T))
     end
-    return c_next, T(rh_mass / dt)
+    c_out, rh_mass = _expm_step_state(B_mat, r_resp, c0_vec, j_vec, T(dt))
+    for (i, i_ax) in enumerate(ax)
+        @inbounds c_next[i_ax] = c_out[i]
+    end
+    return c_next, T(rh_mass / T(dt))
 end
 
 function step_soil_carbon(
@@ -432,7 +628,11 @@ function steady_state_carbon(
     require_same_precision(steady_state_carbon, m.seconds_per_year, env, mean_litter_flux)
     B = compartmental_operator(m, env)
     u = m.input_weights
-    return (-B) \ (u .* mean_litter_flux)
+    rhs = u .* mean_litter_flux
+    return _safe_linear_solve(
+        -B, rhs,
+        "steady_state_carbon compartmental operator is singular; no unique finite equilibrium exists",
+    )
 end
 
 function periodic_steady_state_carbon(
@@ -450,50 +650,55 @@ function periodic_steady_state_carbon(
     B0 = compartmental_operator(m, first(envs))
     u = m.input_weights
     T = promote_type(eltype(B0), eltype(u), eltype(litter_fluxes), typeof(dt))
+    W = _work_scalar_type(T)
+    u_w = W[W(u[j]) for j in 1:n]
+    dt_w = W(dt)
 
     if B0 isa Diagonal
-        cum_hazard = zeros(T, n)
-        b_p = zeros(T, n)
+        cum_hazard = zeros(W, n)
+        b_p = zeros(W, n)
         for t_idx in eachindex(envs, litter_fluxes)
             Bt = compartmental_operator(m, envs[t_idx])
-            lit_t = litter_fluxes[t_idx]
+            lit_w = W(litter_fluxes[t_idx])
             d = Bt.diag
             @inbounds for j in 1:n
-                h_j = (-d[j]) * dt
+                k_j = -W(d[j])
+                h_j = k_j * dt_w
                 cum_hazard[j] += h_j
-                m_jj = exp(-h_j)
-                b_p[j] = m_jj * b_p[j] + T(u[j]) * lit_t * dt
+                b_p[j] = exp(-h_j) * b_p[j] + u_w[j] * lit_w * dt_w * _phi1_decay(k_j, dt_w)
             end
         end
-        return T[
-            iszero(primal_value(b_p[j])) && iszero(primal_value(cum_hazard[j])) ?
-            zero(T) : b_p[j] / (-expm1(-cum_hazard[j]))
-            for j in 1:n
-        ]
+        sol_w = Vector{W}(undef, n)
+        for j in 1:n
+            if iszero(primal_value(cum_hazard[j]))
+                _is_exact_zero_scalar(b_p[j]) ||
+                    throw(DomainError(cum_hazard[j], "periodic_steady_state_carbon pool $j has zero cumulative decay with nonzero litter input"))
+                sol_w[j] = zero(W)
+            else
+                sol_w[j] = b_p[j] / (-expm1(-cum_hazard[j]))
+            end
+        end
+        return T === W ? sol_w : T.(sol_w)
     end
 
-    Phi = Matrix{T}(I, n, n)
-    b_p = zeros(T, n)
-    M_step = Matrix{T}(undef, n, n)
+    D_cycle = zeros(W, n, n)
+    b_p = zeros(W, n)
     for t_idx in eachindex(envs, litter_fluxes)
-        B_mat = Matrix(compartmental_operator(m, envs[t_idx]))
-        lit_t = litter_fluxes[t_idx]
-        fill!(M_step, zero(T))
-        @inbounds for j in 1:n
-            k_j = -B_mat[j, j]
-            f_j = decay_fraction(k_j, dt)
-            M_step[j, j] = one(T) - f_j
-            if primal_value(k_j) > 0
-                for i in 1:n
-                    i == j && continue
-                    M_step[i, j] = (B_mat[i, j] / k_j) * f_j
-                end
-            end
-        end
-        Phi = M_step * Phi
-        b_p = M_step * b_p .+ T.(u) .* (lit_t * dt)
+        B_mat = _to_onebased_matrix(W, compartmental_operator(m, envs[t_idx]))
+        lit_w = W(litter_fluxes[t_idx])
+        P_step, D_step, Psi_step = _expm_step_operators(B_mat, dt_w)
+        D_cycle = D_step .+ D_cycle .+ D_step * D_cycle
+        b_p = P_step * b_p .+ Psi_step * (u_w .* lit_w)
     end
-    return (Matrix{T}(I, n, n) - Phi) \ b_p
+    sol_w = if all(_is_exact_zero_scalar, b_p)
+        zeros(W, n)
+    else
+        _safe_linear_solve(
+            .-D_cycle, b_p,
+            "periodic_steady_state_carbon monodromy defect is singular; no unique periodic equilibrium exists",
+        )
+    end
+    return T === W ? sol_w : T.(sol_w)
 end
 
 function steady_transit_time(
@@ -504,7 +709,7 @@ function steady_transit_time(
     require_same_precision(steady_transit_time, m.seconds_per_year, env, seconds_per_unit)
     B = compartmental_operator(m, env)
     u = m.input_weights
-    z1 = (-B) \ u
+    z1 = _safe_linear_solve(-B, u, "steady_transit_time compartmental operator is singular")
     return sum(z1) / seconds_per_unit
 end
 
@@ -516,8 +721,9 @@ function steady_mean_age(
     require_same_precision(steady_mean_age, m.seconds_per_year, env, seconds_per_unit)
     B = compartmental_operator(m, env)
     u = m.input_weights
-    z1 = (-B) \ u
-    z2 = (-B) \ z1
+    neg_B = -B
+    z1 = _safe_linear_solve(neg_B, u, "steady_mean_age compartmental operator is singular")
+    z2 = _safe_linear_solve(neg_B, z1, "steady_mean_age compartmental operator is singular")
     return (sum(z2) / sum(z1)) / seconds_per_unit
 end
 
@@ -525,8 +731,9 @@ function steady_age_amplification(m::DisorderedSoilWrapper, env::SoilEnvironment
     require_same_precision(steady_age_amplification, m.seconds_per_year, env)
     B = compartmental_operator(m, env)
     u = m.input_weights
-    z1 = (-B) \ u
-    z2 = (-B) \ z1
+    neg_B = -B
+    z1 = _safe_linear_solve(neg_B, u, "steady_age_amplification compartmental operator is singular")
+    z2 = _safe_linear_solve(neg_B, z1, "steady_age_amplification compartmental operator is singular")
     return sum(z2) / (sum(z1) ^ 2)
 end
 
@@ -539,58 +746,112 @@ function steady_radiocarbon_modern(
     primal_value(lambda_decay) > 0 || throw(ArgumentError("lambda_decay must be positive [s⁻¹]"))
     B = compartmental_operator(m, env)
     u = m.input_weights
-    z0 = (-B) \ u
+    z0 = _safe_linear_solve(-B, u, "steady_radiocarbon_modern compartmental operator is singular")
     if B isa Diagonal
         d = B.diag
         z_rad = [u[j] / (lambda_decay - d[j]) for j in eachindex(d)]
         return sum(z_rad) / sum(z0)
     end
     n = size(B, 1)
-    B_mat = Matrix(B)
+    B_mat = _to_onebased_matrix(B)
     T = promote_type(eltype(B_mat), typeof(lambda_decay))
-    z_rad = (lambda_decay * Matrix{T}(I, n, n) - B_mat) \ u
+    z_rad = _safe_linear_solve(
+        lambda_decay * Matrix{T}(I, n, n) - B_mat, u,
+        "steady_radiocarbon_modern radiocarbon operator is singular",
+    )
     return sum(z_rad) / sum(z0)
 end
-
-function pnas_dk_model(;
-    mu_ea::Real = 55.0,
-    sigma_ea::Real = 5.0,
-    tau_ref::Real = 11.766183441958892,
-    t_ref::Real = 283.15,
-    n_nodes::Integer = 28,
-    gas_constant::Real = R_GAS,
-)
-    return from_reference(;
-        pool_turnover = Float64(primal_value(tau_ref)),
-        Tref = Float64(primal_value(t_ref)),
-        dist = GaussianEa(Float64(primal_value(mu_ea)), Float64(primal_value(sigma_ea))),
-        N = Int(n_nodes),
-        R = Float64(primal_value(gas_constant)),
-    )
-end
-
-@inline _default_pnas_tau_ref(::Type{Float64}) = 11.766183441958892
-@inline _default_pnas_tau_ref(::Type{P}) where {P<:AbstractFloat} =
-    P(11766183441958892) / P(1000000000000000)
-
-@inline _default_pnas_d_cm2(::Type{Float64}) = 3.1232055166201125
-@inline _default_pnas_d_cm2(::Type{P}) where {P<:AbstractFloat} =
-    P(31232055166201125) / P(10000000000000000)
-
-@inline _default_pnas_v_mm(::Type{Float64}) = 0.12979520793176383
-@inline _default_pnas_v_mm(::Type{P}) where {P<:AbstractFloat} =
-    P(12979520793176383) / P(100000000000000000)
 
 @inline _default_pnas_rgas(::Type{Float64}) = R_GAS
 @inline _default_pnas_rgas(::Type{P}) where {P<:AbstractFloat} =
     P(8314462618) / P(1000000000000)
 
+function _pnas_preset_params(::Type{P}, preset::Symbol) where {P<:AbstractFloat}
+    t_ref = P(28315) / P(100)
+    mu_ea = P(55)
+    root_frac = P(1) / P(4)
+    if preset === :canonical
+        return (;
+            mu_ea,
+            sigma_ea = P(5),
+            tau_ref = P(11766183441958892) / P(1000000000000000),
+            t_ref,
+            d_cm2_yr = P(31232055166201125) / P(10000000000000000),
+            v_mm_yr = P(12979520793176383) / P(100000000000000000),
+            root_fraction = root_frac,
+            root_efolding = P(1) / P(4),
+        )
+    elseif preset === :illustration
+        return (;
+            mu_ea,
+            sigma_ea = P(5),
+            tau_ref = P(10),
+            t_ref,
+            d_cm2_yr = P(31232055166201125) / P(10000000000000000),
+            v_mm_yr = P(12979520793176383) / P(100000000000000000),
+            root_fraction = root_frac,
+            root_efolding = P(1) / P(4),
+        )
+    elseif preset === :cru_global_fit
+        # DisorderedKinetics.jl/analysis/paper/manuscript-fit.txt
+        return (;
+            mu_ea,
+            sigma_ea = P(5253650685926317) / P(1000000000000000),
+            tau_ref = P(11766183441958892) / P(1000000000000000),
+            t_ref,
+            d_cm2_yr = P(31232055166201125) / P(10000000000000000),
+            v_mm_yr = P(12979520793176383) / P(100000000000000000),
+            root_fraction = root_frac,
+            root_efolding = P(1) / P(4),
+        )
+    elseif preset === :blodgett_cru_fit
+        # DisorderedKinetics.jl/output/paper-cru/fit/blodgett.txt
+        return (;
+            mu_ea,
+            sigma_ea = P(5283381381643809) / P(1000000000000000),
+            tau_ref = P(11102237529245388) / P(1000000000000000),
+            t_ref,
+            d_cm2_yr = P(3152289835720066) / P(1000000000000000),
+            v_mm_yr = P(14335533897789736) / P(10000000000000000),
+            root_fraction = root_frac,
+            root_efolding = one(P),
+        )
+    end
+    throw(ArgumentError(
+        "unknown PNAS preset :$preset; expected :canonical, :illustration, :cru_global_fit, or :blodgett_cru_fit",
+    ))
+end
+
+function pnas_dk_model(;
+    preset::Symbol = :canonical,
+    mu_ea::Union{Nothing,Real} = nothing,
+    sigma_ea::Union{Nothing,Real} = nothing,
+    tau_ref::Union{Nothing,Real} = nothing,
+    t_ref::Union{Nothing,Real} = nothing,
+    n_nodes::Integer = 28,
+    gas_constant::Real = R_GAS,
+)
+    pars = _pnas_preset_params(Float64, preset)
+    mu_v = mu_ea === nothing ? pars.mu_ea : Float64(primal_value(mu_ea))
+    sig_v = sigma_ea === nothing ? pars.sigma_ea : Float64(primal_value(sigma_ea))
+    tau_v = tau_ref === nothing ? pars.tau_ref : Float64(primal_value(tau_ref))
+    tref_v = t_ref === nothing ? pars.t_ref : Float64(primal_value(t_ref))
+    return from_reference(;
+        pool_turnover = tau_v,
+        Tref = tref_v,
+        dist = GaussianEa(mu_v, sig_v),
+        N = Int(n_nodes),
+        R = Float64(primal_value(gas_constant)),
+    )
+end
+
 function pnas_disordered_soil_model(
     ::Type{FT} = Float64;
-    mu_ea::Real = primal_float_type(FT)(55),
-    sigma_ea::Real = primal_float_type(FT)(5),
-    tau_ref::Real = _default_pnas_tau_ref(primal_float_type(FT)),
-    t_ref::Real = primal_float_type(FT)(28315) / primal_float_type(FT)(100),
+    preset::Symbol = :canonical,
+    mu_ea::Union{Nothing,Real} = nothing,
+    sigma_ea::Union{Nothing,Real} = nothing,
+    tau_ref::Union{Nothing,Real} = nothing,
+    t_ref::Union{Nothing,Real} = nothing,
     n_nodes::Integer = 28,
     gas_constant::Real = _default_pnas_rgas(primal_float_type(FT)),
     freezing_gate::AbstractTemperatureScalar = pnas_freezing_gate(FT),
@@ -599,31 +860,46 @@ function pnas_disordered_soil_model(
     routing::AbstractTemperatureRouting = SoilTempRouting(),
     seconds_per_year::Real = FT(primal_float_type(FT)(31557600)),
 ) where {FT<:Real}
+    P0 = primal_float_type(FT)
+    pars = _pnas_preset_params(P0, preset)
+    mu_arg = mu_ea === nothing ? pars.mu_ea : mu_ea
+    sig_arg = sigma_ea === nothing ? pars.sigma_ea : sigma_ea
+    tau_arg = tau_ref === nothing ? pars.tau_ref : tau_ref
+    tref_arg = t_ref === nothing ? pars.t_ref : t_ref
     require_same_precision(
         pnas_disordered_soil_model,
-        zero(FT), mu_ea, sigma_ea, tau_ref, t_ref, gas_constant,
+        zero(FT), mu_arg, sig_arg, tau_arg, tref_arg, gas_constant,
         freezing_gate, moisture, oxygen, routing, seconds_per_year,
     )
-    primal_value(sigma_ea) > 0 || throw(ArgumentError("sigma_ea must be positive [kJ mol⁻¹]"))
-    primal_value(tau_ref) > 0 || throw(ArgumentError("tau_ref must be positive [yr]"))
-    primal_value(t_ref) > 0 || throw(ArgumentError("t_ref must be positive [K]"))
-    primal_value(gas_constant) > 0 || throw(ArgumentError("gas_constant must be positive [kJ mol⁻¹ K⁻¹]"))
-    primal_value(seconds_per_year) > 0 || throw(ArgumentError("seconds_per_year must be positive [s yr⁻¹]"))
+    is_finite_scalar(mu_arg) || throw(ArgumentError("mu_ea must be finite [kJ mol⁻¹]"))
+    (is_finite_scalar(sig_arg) && primal_value(sig_arg) > 0) ||
+        throw(ArgumentError("sigma_ea must be finite and positive [kJ mol⁻¹]"))
+    (is_finite_scalar(tau_arg) && primal_value(tau_arg) > 0) ||
+        throw(ArgumentError("tau_ref must be finite and positive [yr]"))
+    (is_finite_scalar(tref_arg) && primal_value(tref_arg) > 0) ||
+        throw(ArgumentError("t_ref must be finite and positive [K]"))
+    (is_finite_scalar(gas_constant) && primal_value(gas_constant) > 0) ||
+        throw(ArgumentError("gas_constant must be finite and positive [kJ mol⁻¹ K⁻¹]"))
+    (is_finite_scalar(seconds_per_year) && primal_value(seconds_per_year) > 0) ||
+        throw(ArgumentError("seconds_per_year must be finite and positive [s yr⁻¹]"))
     n_int = Int(n_nodes)
     n_int >= 1 || throw(ArgumentError("n_nodes must be >= 1"))
 
     FT_eff = promote_type(
-        FT, typeof(mu_ea), typeof(sigma_ea), typeof(tau_ref),
-        typeof(t_ref), typeof(gas_constant), typeof(seconds_per_year),
+        FT, typeof(mu_arg), typeof(sig_arg), typeof(tau_arg),
+        typeof(tref_arg), typeof(gas_constant), typeof(seconds_per_year),
     )
     P = primal_float_type(FT_eff)
-    dk = pnas_dk_model(; mu_ea, sigma_ea, tau_ref, t_ref, n_nodes = n_int, gas_constant)
+    dk = pnas_dk_model(;
+        preset = preset, mu_ea = mu_arg, sigma_ea = sig_arg,
+        tau_ref = tau_arg, t_ref = tref_arg, n_nodes = n_int, gas_constant = gas_constant,
+    )
     xs, us = _gh_normalized(P, n_int)
     sqrt2 = sqrt(P(2))
-    mu_t = FT_eff(mu_ea)
-    sig_t = FT_eff(sigma_ea)
-    tau_t = FT_eff(tau_ref)
-    tref_t = FT_eff(t_ref)
+    mu_t = FT_eff(mu_arg)
+    sig_t = FT_eff(sig_arg)
+    tau_t = FT_eff(tau_arg)
+    tref_t = FT_eff(tref_arg)
     r_t = FT_eff(gas_constant)
     sec_t = FT_eff(seconds_per_year)
 
@@ -647,13 +923,16 @@ function VerticalSoilColumn(
     oxygen::AbstractOxygenScalar = NoOxygenScalar(),
     routing::AbstractTemperatureRouting = SoilTempRouting(),
     depth_efolding::Union{Nothing,Real} = nothing,
+    bottom_boundary::Symbol = :closed,
+    bottom_advection::Union{Nothing,Real} = nothing,
     seconds_per_year::Real = 31557600.0,
 )
     require_same_precision(VerticalSoilColumn, moisture, oxygen, routing, seconds_per_year)
     temperature_gate !== nothing && require_same_precision(VerticalSoilColumn, temperature_gate, seconds_per_year)
     depth_efolding !== nothing && require_same_precision(VerticalSoilColumn, depth_efolding, seconds_per_year)
-    primal_value(seconds_per_year) > 0 ||
-        throw(ArgumentError("seconds_per_year must be positive"))
+    bottom_advection !== nothing && require_same_precision(VerticalSoilColumn, bottom_advection, seconds_per_year)
+    (is_finite_scalar(seconds_per_year) && primal_value(seconds_per_year) > 0) ||
+        throw(ArgumentError("seconds_per_year must be finite and positive"))
     FT = typeof(float(seconds_per_year))
     P = primal_float_type(FT)
     base_soil = DisorderedSoilModel(
@@ -681,53 +960,74 @@ function VerticalSoilColumn(
         input_weights = w_ft,
         mix_mask = layered.mix,
         depth_efolding = depth_efolding,
+        bottom_boundary = bottom_boundary,
+        bottom_advection = bottom_advection,
     )
 end
 
 function pnas_vertical_soil_column(
     ::Type{FT} = Float64;
+    preset::Symbol = :canonical,
     dz::AbstractVector{<:Real} = vcat(
         fill(FT(primal_float_type(FT)(1) / primal_float_type(FT)(10)), 10),
         fill(FT(primal_float_type(FT)(1) / primal_float_type(FT)(4)), 4),
     ),
-    mu_ea::Real = primal_float_type(FT)(55),
-    sigma_ea::Real = primal_float_type(FT)(5),
-    tau_ref::Real = _default_pnas_tau_ref(primal_float_type(FT)),
-    t_ref::Real = primal_float_type(FT)(28315) / primal_float_type(FT)(100),
+    mu_ea::Union{Nothing,Real} = nothing,
+    sigma_ea::Union{Nothing,Real} = nothing,
+    tau_ref::Union{Nothing,Real} = nothing,
+    t_ref::Union{Nothing,Real} = nothing,
     n_nodes::Integer = 28,
     gas_constant::Real = _default_pnas_rgas(primal_float_type(FT)),
-    d_cm2_yr::Real = _default_pnas_d_cm2(primal_float_type(FT)),
-    v_mm_yr::Real = _default_pnas_v_mm(primal_float_type(FT)),
-    root_fraction::Real = primal_float_type(FT)(1) / primal_float_type(FT)(4),
-    root_efolding::Real = primal_float_type(FT)(1) / primal_float_type(FT)(4),
+    d_cm2_yr::Union{Nothing,Real} = nothing,
+    v_mm_yr::Union{Nothing,Real} = nothing,
+    root_fraction::Union{Nothing,Real} = nothing,
+    root_efolding::Union{Nothing,Real} = nothing,
     freezing_gate::AbstractTemperatureScalar = pnas_freezing_gate(FT),
     moisture::AbstractMoistureScalar = NoMoistureScalar(),
     oxygen::AbstractOxygenScalar = NoOxygenScalar(),
     routing::AbstractTemperatureRouting = SoilTempRouting(),
     depth_efolding::Union{Nothing,Real} = nothing,
+    bottom_boundary::Symbol = :closed,
+    bottom_advection::Union{Nothing,Real} = nothing,
     seconds_per_year::Real = FT(primal_float_type(FT)(31557600)),
 ) where {FT<:Real}
+    P0 = primal_float_type(FT)
+    pars = _pnas_preset_params(P0, preset)
+    mu_arg = mu_ea === nothing ? pars.mu_ea : mu_ea
+    sig_arg = sigma_ea === nothing ? pars.sigma_ea : sigma_ea
+    tau_arg = tau_ref === nothing ? pars.tau_ref : tau_ref
+    tref_arg = t_ref === nothing ? pars.t_ref : t_ref
+    d_arg = d_cm2_yr === nothing ? pars.d_cm2_yr : d_cm2_yr
+    v_arg = v_mm_yr === nothing ? pars.v_mm_yr : v_mm_yr
+    rf_arg = root_fraction === nothing ? pars.root_fraction : root_fraction
+    ref_arg = root_efolding === nothing ? pars.root_efolding : root_efolding
+
     require_same_precision(
         pnas_vertical_soil_column,
-        zero(FT), dz, mu_ea, sigma_ea, tau_ref, t_ref, gas_constant,
-        d_cm2_yr, v_mm_yr, root_fraction, root_efolding,
+        zero(FT), dz, mu_arg, sig_arg, tau_arg, tref_arg, gas_constant,
+        d_arg, v_arg, rf_arg, ref_arg,
         freezing_gate, moisture, oxygen, routing, seconds_per_year,
     )
     depth_efolding !== nothing && require_same_precision(pnas_vertical_soil_column, depth_efolding, seconds_per_year)
+    bottom_advection !== nothing && require_same_precision(pnas_vertical_soil_column, bottom_advection, seconds_per_year)
+    (is_finite_scalar(d_arg) && is_finite_scalar(v_arg) && is_finite_scalar(rf_arg) && is_finite_scalar(ref_arg)) ||
+        throw(ArgumentError("pnas_vertical_soil_column transport and root parameters must be finite"))
     FT_def = depth_efolding === nothing ? FT : typeof(depth_efolding)
+    FT_ba = bottom_advection === nothing ? FT : typeof(bottom_advection)
     FT_eff = promote_type(
-        FT, eltype(dz), typeof(mu_ea), typeof(sigma_ea), typeof(tau_ref),
-        typeof(t_ref), typeof(gas_constant), typeof(d_cm2_yr), typeof(v_mm_yr),
-        typeof(root_fraction), typeof(root_efolding), typeof(seconds_per_year), FT_def,
+        FT, eltype(dz), typeof(mu_arg), typeof(sig_arg), typeof(tau_arg),
+        typeof(tref_arg), typeof(gas_constant), typeof(d_arg), typeof(v_arg),
+        typeof(rf_arg), typeof(ref_arg), typeof(seconds_per_year), FT_def, FT_ba,
     )
     P = primal_float_type(FT_eff)
     sec = FT_eff(seconds_per_year)
     base_m = pnas_disordered_soil_model(
         FT_eff;
-        mu_ea = mu_ea,
-        sigma_ea = sigma_ea,
-        tau_ref = tau_ref,
-        t_ref = t_ref,
+        preset = preset,
+        mu_ea = mu_arg,
+        sigma_ea = sig_arg,
+        tau_ref = tau_arg,
+        t_ref = tref_arg,
         n_nodes = n_nodes,
         gas_constant = gas_constant,
         freezing_gate = freezing_gate,
@@ -736,20 +1036,22 @@ function pnas_vertical_soil_column(
         routing = routing,
         seconds_per_year = sec,
     )
-    d_m2_s = (FT_eff(d_cm2_yr) * FT_eff(inv(P(10000)))) / sec
-    v_m_s = (FT_eff(v_mm_yr) * FT_eff(inv(P(1000)))) / sec
+    d_m2_s = (FT_eff(d_arg) * FT_eff(inv(P(10000)))) / sec
+    v_m_s = (FT_eff(v_arg) * FT_eff(inv(P(1000)))) / sec
     w_in = surface_and_root_input_weights(
         dz;
-        root_fraction = FT_eff(root_fraction),
-        root_efolding = FT_eff(root_efolding),
+        root_fraction = FT_eff(rf_arg),
+        root_efolding = FT_eff(ref_arg),
     )
     return VerticalSoilColumn(;
         base = base_m,
         dz = dz,
         diffusivity = d_m2_s,
         advection = v_m_s,
-        input_weights = collect(w_in),
+        input_weights = _to_onebased_vector(w_in),
         depth_efolding = depth_efolding,
+        bottom_boundary = bottom_boundary,
+        bottom_advection = bottom_advection,
     )
 end
 
@@ -759,40 +1061,13 @@ struct SoilBGCTemperatureXi{M<:AbstractRateModifier,FT<:Real} <: TemperatureResp
     xi_ref::FT
 end
 
-@inline _modifier_routing(m::MultiplicativeModifier) = m.routing
-@inline _modifier_routing(m::CappedModifier) = _modifier_routing(m.base)
-@inline _modifier_routing(::AbstractRateModifier) = SoilTempRouting()
-
-@inline function _env_at_temperature(env::SoilEnvironment{FT}, routing::AbstractTemperatureRouting, T) where {FT}
-    z = zero(T)
-    if routing isa AirTempRouting
-        return SoilEnvironment(
-            env.t_soil + z, T + zero(env.t_air), env.theta_liq + z, env.theta_ice + z,
-            env.theta_sat + z, env.theta_fc + z, env.theta_wilt + z, env.psi_mpa + z,
-            env.precip_rate + z, env.o2_scalar + z, env.t_top_soil + z,
-        )
-    elseif routing isa TopLayerFreezeGateRouting
-        return SoilEnvironment(
-            T + zero(env.t_soil), env.t_air + z, env.theta_liq + z, env.theta_ice + z,
-            env.theta_sat + z, env.theta_fc + z, env.theta_wilt + z, env.psi_mpa + z,
-            env.precip_rate + z, env.o2_scalar + z, T + zero(env.t_top_soil),
-        )
-    else
-        return SoilEnvironment(
-            T + zero(env.t_soil), env.t_air + z, env.theta_liq + z, env.theta_ice + z,
-            env.theta_sat + z, env.theta_fc + z, env.theta_wilt + z, env.psi_mpa + z,
-            env.precip_rate + z, env.o2_scalar + z, env.t_top_soil + z,
-        )
-    end
-end
-
 function xi(r::SoilBGCTemperatureXi{M,FT}, T) where {M,FT}
     t_conv = T isa AbstractFloat ? FT(T) : T
     env_t = _env_at_temperature(r.env_ref, _modifier_routing(r.modifier), t_conv)
     return environmental_modifier(r.modifier, env_t) / r.xi_ref
 end
 
-struct SoilBGCCompartmentalAdapter{W<:DisorderedSoilWrapper,FT<:Real} <: CompartmentalModel
+struct SoilBGCCompartmentalAdapter{W<:AbstractSoilBGCModel,FT<:Real} <: CompartmentalModel
     wrapper::W
     env_ref::SoilEnvironment{FT}
     seconds_per_year::Float64
@@ -801,20 +1076,68 @@ struct SoilBGCCompartmentalAdapter{W<:DisorderedSoilWrapper,FT<:Real} <: Compart
     pool_labels::Vector{String}
 end
 
+function _adapter_operator_sec(m::DisorderedSoilWrapper, env_ref::SoilEnvironment, t_conv)
+    env_t = _env_at_temperature(env_ref, m.routing, t_conv)
+    return compartmental_operator(m, env_t)
+end
+
+function _adapter_operator_sec(c::CompartmentalCascade, env_ref::SoilEnvironment, t_conv)
+    if c.modifier isa AbstractRateModifier
+        env_t = _env_at_temperature(env_ref, _modifier_routing(c.modifier), t_conv)
+        B = compartmental_operator(c, env_t)
+        return is_diagonal_pool_model(c) ?
+            Diagonal([B[i, i] for i in axes(B, 1)]) : _to_onebased_matrix(B)
+    end
+    ax = axes(c.base_rates, 1)
+    n = length(c.base_rates)
+    mods = c.modifier
+    rates = Vector{Any}(undef, n)
+    for (cj, j) in enumerate(ax)
+        mj = mods[j]
+        env_tj = _env_at_temperature(env_ref, _modifier_routing(mj), t_conv)
+        rates[cj] = c.base_rates[j] * environmental_modifier(mj, env_tj)
+    end
+    T_el = promote_type(eltype(c.transfer), map(typeof, rates)...)
+    if is_diagonal_pool_model(c)
+        diag_v = Vector{T_el}(undef, n)
+        for (cj, j) in enumerate(ax)
+            @inbounds diag_v[cj] = T_el(c.transfer[j, j]) * T_el(rates[cj])
+        end
+        return Diagonal(diag_v)
+    end
+    B = Matrix{T_el}(undef, n, n)
+    for (cj, j) in enumerate(ax)
+        kj = T_el(rates[cj])
+        for (ci, i) in enumerate(ax)
+            @inbounds B[ci, cj] = T_el(c.transfer[i, j]) * kj
+        end
+    end
+    return B
+end
+
 function compartmental_matrix(a::SoilBGCCompartmentalAdapter{W,FT}, T) where {W,FT}
-    t_conv = T isa AbstractFloat ? FT(T) : T
-    env_t = _env_at_temperature(a.env_ref, a.wrapper.routing, t_conv)
-    B_sec = compartmental_operator(a.wrapper, env_t)
+    P_ref = primal_float_type(FT)
+    cast_f64 = (T isa Float64) || (T isa Integer)
+    t_conv = if cast_f64
+        FT(T)
+    elseif T isa AbstractFloat
+        typeof(T) === P_ref ? FT(T) : T
+    else
+        T
+    end
+    B_sec = _adapter_operator_sec(a.wrapper, a.env_ref, t_conv)
+    sec_scale = cast_f64 ? a.seconds_per_year : oftype(primal_value(T), a.seconds_per_year)
     if B_sec isa Diagonal
-        if T isa AbstractFloat
+        if cast_f64
             return Diagonal(Float64.(primal_value.(B_sec.diag)) .* a.seconds_per_year)
         end
-        return Diagonal(B_sec.diag .* a.seconds_per_year)
+        return Diagonal(B_sec.diag .* sec_scale)
     end
-    if T isa AbstractFloat
-        return Float64.(primal_value.(Matrix(B_sec))) .* a.seconds_per_year
+    B_mat = _to_onebased_matrix(B_sec)
+    if cast_f64
+        return Float64.(primal_value.(B_mat)) .* a.seconds_per_year
     end
-    return Matrix(B_sec) .* a.seconds_per_year
+    return B_mat .* sec_scale
 end
 
 input_partition(a::SoilBGCCompartmentalAdapter) = a.u
@@ -826,10 +1149,12 @@ function to_disordered_kinetics_model(
     m::DisorderedSoilWrapper,
     env_ref::SoilEnvironment;
     seconds_per_year::Real = m.seconds_per_year,
+    name::AbstractString = "",
 )
+    _ = name
     require_same_precision(to_disordered_kinetics_model, m.seconds_per_year, env_ref, seconds_per_year)
-    primal_value(seconds_per_year) > 0 ||
-        throw(ArgumentError("seconds_per_year must be positive"))
+    (is_finite_scalar(seconds_per_year) && primal_value(seconds_per_year) > 0) ||
+        throw(ArgumentError("seconds_per_year must be finite and positive"))
     u_f64 = Float64[Float64(primal_value(x)) for x in m.input_weights]
     u_f64 ./= sum(u_f64)
     e_f64 = if m.node_ea !== nothing
@@ -847,13 +1172,22 @@ end
 function to_disordered_kinetics_model(
     cascade::CompartmentalCascade,
     env_ref::SoilEnvironment;
-    seconds_per_year::Real = 31557600.0,
+    seconds_per_year::Real = oftype(primal_value(first(cascade.base_rates)), 31557600),
     name::AbstractString = "SoilBiogeochemistryCascade",
 )
-    primal_value(seconds_per_year) > 0 ||
-        throw(ArgumentError("seconds_per_year must be positive"))
-    B_sec = Matrix(compartmental_operator(cascade, env_ref))
-    B_yr = Float64.(B_sec .* seconds_per_year)
+    require_same_precision(to_disordered_kinetics_model, cascade, env_ref, seconds_per_year)
+    (is_finite_scalar(seconds_per_year) && primal_value(seconds_per_year) > 0) ||
+        throw(ArgumentError("seconds_per_year must be finite and positive"))
+    u_vec = Float64[Float64(primal_value(x)) for x in _to_onebased_vector(cascade.input_fractions)]
+    u_vec ./= sum(u_vec)
+    names = String.(cascade.pool_names)
+    if cascade.modifier isa AbstractVector
+        return SoilBGCCompartmentalAdapter{typeof(cascade),typeof(env_ref.t_soil)}(
+            cascade, env_ref, Float64(primal_value(seconds_per_year)), u_vec, nothing, names,
+        )
+    end
+    B_sec = _to_onebased_matrix(compartmental_operator(cascade, env_ref))
+    B_yr = Float64.(primal_value.(B_sec .* seconds_per_year))
     n = size(B_yr, 1)
     rates_yr = Float64[-B_yr[j, j] for j in 1:n]
     all(>(0.0), rates_yr) ||
@@ -862,14 +1196,8 @@ function to_disordered_kinetics_model(
     for j in 1:n, i in 1:n
         A_mat[i, j] = i == j ? -1.0 : B_yr[i, j] / rates_yr[j]
     end
-    u_vec = Float64.(collect(cascade.input_fractions))
-    names = String.(cascade.pool_names)
-    xi_resp = if cascade.modifier isa AbstractRateModifier
-        xi_r = environmental_modifier(cascade.modifier, env_ref)
-        SoilBGCTemperatureXi(cascade.modifier, env_ref, xi_r)
-    else
-        ConstantXi()
-    end
+    xi_r = environmental_modifier(cascade.modifier, env_ref)
+    xi_resp = SoilBGCTemperatureXi(cascade.modifier, env_ref, xi_r)
     return CascadeModel(String(name), names, rates_yr, A_mat, u_vec; ξ = xi_resp)
 end
 
@@ -877,25 +1205,83 @@ end
 @inline _model_routing(m::CompartmentalCascade) =
     m.modifier isa AbstractRateModifier ? _modifier_routing(m.modifier) : SoilTempRouting()
 
+function _uniform_probe_temperatures(
+    routing::AbstractTemperatureRouting,
+    layer_envs::AbstractVector{<:SoilEnvironment},
+)
+    t1 = routed_temperature(routing, first(layer_envs))
+    T = typeof(t1)
+    P = primal_float_type(T)
+    cands = T[t1]
+    for idx in Iterators.drop(eachindex(layer_envs), 1)
+        ti = T(routed_temperature(routing, layer_envs[idx]))
+        if all(c -> primal_value(c) != primal_value(ti), cands)
+            push!(cands, ti)
+        end
+    end
+    for num in (29315, 28315, 30315)
+        tf = T(P(num) / P(100))
+        if all(c -> primal_value(c) != primal_value(tf), cands)
+            push!(cands, tf)
+        end
+    end
+    return cands
+end
+
 function _check_layer_uniform_nonthermal!(
     base::AbstractSoilBGCModel,
     layer_envs_ref::AbstractVector{<:SoilEnvironment},
 )
     length(layer_envs_ref) <= 1 && return nothing
-    rout = _model_routing(base)
     e1 = first(layer_envs_ref)
-    t_probe = routed_temperature(rout, e1)
-    B1 = Matrix(compartmental_operator(base, e1))
-    scale_ref = max(maximum(abs, primal_value.(B1)), 1.0e-30)
-    for idx in Iterators.drop(eachindex(layer_envs_ref), 1)
-        el_iso = _env_at_temperature(layer_envs_ref[idx], rout, t_probe)
-        Bl = Matrix(compartmental_operator(base, el_iso))
-        diff = maximum(abs, primal_value.(Bl) .- primal_value.(B1))
-        if diff > 1.0e-10 * scale_ref
-            throw(ArgumentError(
-                "DisorderedKinetics.AbstractLayeredModel requires layer-uniform non-temperature modifiers across layer_envs_ref; use column_profile_diagnostics for depth-varying moisture/oxygen columns",
-            ))
+    P_env = primal_float_type(typeof(e1.t_soil))
+    rel_tol = P_env === Float32 ? P_env(1.0f-5) : P_env(1.0e-10)
+    floor_tol = P_env === Float32 ? P_env(1.0f-30) : P_env(1.0e-30)
+    err_msg = "DisorderedKinetics.AbstractLayeredModel requires layer-uniform non-temperature modifiers across layer_envs_ref; use column_profile_diagnostics for depth-varying moisture/oxygen columns"
+    if base isa CompartmentalCascade && base.modifier isa AbstractVector
+        ax = axes(base.base_rates, 1)
+        mods = base.modifier
+        for j in ax
+            mj = mods[j]
+            rj = _modifier_routing(mj)
+            for t_probe in _uniform_probe_temperatures(rj, layer_envs_ref)
+                e1_iso = _env_at_temperature(e1, rj, t_probe)
+                k1 = primal_value(base.base_rates[j] * environmental_modifier(mj, e1_iso))
+                max_k = abs(k1)
+                for idx in Iterators.drop(eachindex(layer_envs_ref), 1)
+                    el_iso = _env_at_temperature(layer_envs_ref[idx], rj, t_probe)
+                    kl = primal_value(base.base_rates[j] * environmental_modifier(mj, el_iso))
+                    scale_ref = max(abs(k1), abs(kl), oftype(max_k, floor_tol))
+                    if abs(kl - k1) > oftype(max_k, rel_tol) * scale_ref
+                        throw(ArgumentError(err_msg))
+                    end
+                    max_k = max(max_k, abs(kl))
+                end
+                max_k > zero(max_k) && break
+            end
         end
+        return nothing
+    end
+    rout = _model_routing(base)
+    for t_probe in _uniform_probe_temperatures(rout, layer_envs_ref)
+        e1_iso = _env_at_temperature(e1, rout, t_probe)
+        B1 = _to_onebased_matrix(compartmental_operator(base, e1_iso))
+        p1 = primal_value.(B1)
+        m1 = maximum(abs, p1)
+        max_b = m1
+        for idx in Iterators.drop(eachindex(layer_envs_ref), 1)
+            el_iso = _env_at_temperature(layer_envs_ref[idx], rout, t_probe)
+            Bl = _to_onebased_matrix(compartmental_operator(base, el_iso))
+            pl = primal_value.(Bl)
+            ml = maximum(abs, pl)
+            scale_ref = max(m1, ml, oftype(m1, floor_tol))
+            diff = maximum(abs, pl .- p1)
+            if diff > oftype(m1, rel_tol) * scale_ref
+                throw(ArgumentError(err_msg))
+            end
+            max_b = max(max_b, ml)
+        end
+        max_b > zero(max_b) && break
     end
     return nothing
 end
@@ -903,10 +1289,13 @@ end
 function to_disordered_kinetics_column(
     col::VerticalSoilColumn,
     layer_envs_ref::AbstractVector{<:SoilEnvironment};
-    seconds_per_year::Real = 31557600.0,
+    seconds_per_year::Real = oftype(primal_value(first(col.dz)), 31557600),
 )
-    primal_value(seconds_per_year) > 0 ||
-        throw(ArgumentError("seconds_per_year must be positive"))
+    require_same_precision(to_disordered_kinetics_column, col.dz, layer_envs_ref, seconds_per_year)
+    (is_finite_scalar(seconds_per_year) && primal_value(seconds_per_year) > 0) ||
+        throw(ArgumentError("seconds_per_year must be finite and positive"))
+    col.bottom_boundary === :closed ||
+        throw(ArgumentError("DisorderedKinetics.AbstractLayeredModel only supports bottom_boundary = :closed; use column_profile_diagnostics for :free_drainage columns"))
     isinf(primal_value(col.depth_efolding)) ||
         throw(ArgumentError("DisorderedKinetics.AbstractLayeredModel has no empirical depth_efolding; require depth_efolding == Inf"))
     length(layer_envs_ref) == length(col.dz) ||

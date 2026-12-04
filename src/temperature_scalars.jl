@@ -42,9 +42,11 @@ struct Q10TempScalar{FT<:Real} <: AbstractTemperatureScalar
     q10_frozen::FT
     function Q10TempScalar{FT}(fields::Vararg{Any,4}) where {FT<:Real}
         s = new{FT}(continuous_fields(FT, Q10TempScalar{FT}, fields)...)
-        primal_value(s.q10) > 0 && primal_value(s.q10_frozen) > 0 &&
+        is_finite_scalar(s.q10) && is_finite_scalar(s.q10_frozen) &&
+            is_finite_scalar(s.t_ref) && is_finite_scalar(s.t_freeze) &&
+            primal_value(s.q10) > 0 && primal_value(s.q10_frozen) > 0 &&
             primal_value(s.t_ref) > 0 && primal_value(s.t_freeze) > 0 ||
-            throw(ArgumentError("Q10TempScalar requires positive q10, q10_frozen, t_ref, and t_freeze"))
+            throw(ArgumentError("Q10TempScalar requires finite positive q10, q10_frozen, t_ref, and t_freeze"))
         return s
     end
 end
@@ -67,7 +69,8 @@ struct ArrheniusTempScalar{FT<:Real} <: AbstractTemperatureScalar
     gas_constant::FT
     function ArrheniusTempScalar{FT}(fields::Vararg{Any,3}) where {FT<:Real}
         s = new{FT}(continuous_fields(FT, ArrheniusTempScalar{FT}, fields)...)
-        is_finite_scalar(s.activation_energy) && primal_value(s.t_ref) > 0 &&
+        is_finite_scalar(s.activation_energy) && is_finite_scalar(s.t_ref) &&
+            is_finite_scalar(s.gas_constant) && primal_value(s.t_ref) > 0 &&
             primal_value(s.gas_constant) > 0 ||
             throw(ArgumentError("ArrheniusTempScalar requires finite activation_energy and positive t_ref, gas_constant"))
         return s
@@ -94,7 +97,8 @@ struct PeakedArrheniusTempScalar{FT<:Real} <: AbstractTemperatureScalar
     function PeakedArrheniusTempScalar{FT}(fields::Vararg{Any,5}) where {FT<:Real}
         s = new{FT}(continuous_fields(FT, PeakedArrheniusTempScalar{FT}, fields)...)
         is_finite_scalar(s.activation_energy) && is_finite_scalar(s.deactivation_energy) &&
-            is_finite_scalar(s.entropy) && primal_value(s.t_ref) > 0 &&
+            is_finite_scalar(s.entropy) && is_finite_scalar(s.t_ref) &&
+            is_finite_scalar(s.gas_constant) && primal_value(s.t_ref) > 0 &&
             primal_value(s.gas_constant) > 0 ||
             throw(ArgumentError("PeakedArrheniusTempScalar requires finite energies/entropy and positive t_ref, gas_constant"))
         return s
@@ -106,13 +110,15 @@ PeakedArrheniusTempScalar(; activation_energy::Real, deactivation_energy::Real, 
     PeakedArrheniusTempScalar(activation_energy, deactivation_energy, entropy, t_ref, gas_constant)
 
 """
-    LloydTaylorTempScalar(; e0, t_ref, t_0, t_min, floor_value=zero(e0))
-    LloydTaylorTempScalar(e0, t_ref, t_0, t_min, floor_value)
+    LloydTaylorTempScalar(; e0, t_ref, t_0, t_min, floor_value=zero(e0), strict_cutoff=false)
+    LloydTaylorTempScalar(e0, t_ref, t_0, t_min, floor_value, strict_cutoff=false)
 
 Parameterize the Lloyd & Taylor (1994) soil respiration scalar (`CABLE-POP`, `LPJ-EOSIM`,
 `LPJmL`, `LPX-Bern`, `VISIT`):
 ``f_{\\mathrm{floor}} + (1 - f_{\\mathrm{floor}}) \\exp\\big[E_0 \\big((T_{\\mathrm{ref}} - T_0)^{-1} - (\\max(T, T_{\\min}) - T_0)^{-1}\\big)\\big]``.
 Temperatures `t_ref`, `t_0`, and `t_min` are in K with `t_ref > t_0` and `t_min > t_0`.
+When `strict_cutoff=true` (`LPJmL-5.10.0` `src/soil/temp_response.c:28-34`), temperatures
+strictly below `t_min` return `0` while `T == t_min` retains its formula value.
 """
 struct LloydTaylorTempScalar{FT<:Real} <: AbstractTemperatureScalar
     e0::FT
@@ -120,19 +126,35 @@ struct LloydTaylorTempScalar{FT<:Real} <: AbstractTemperatureScalar
     t_0::FT
     t_min::FT
     floor_value::FT
-    function LloydTaylorTempScalar{FT}(fields::Vararg{Any,5}) where {FT<:Real}
-        s = new{FT}(continuous_fields(FT, LloydTaylorTempScalar{FT}, fields)...)
-        primal_value(s.t_ref) > primal_value(s.t_0) &&
+    strict_cutoff::Bool
+    function LloydTaylorTempScalar{FT}(
+        e0, t_ref, t_0, t_min, floor_value, strict_cutoff::Bool = false,
+    ) where {FT<:Real}
+        cfields = continuous_fields(
+            FT, LloydTaylorTempScalar{FT}, (e0, t_ref, t_0, t_min, floor_value),
+        )
+        s = new{FT}(cfields..., strict_cutoff)
+        is_finite_scalar(s.e0) && is_finite_scalar(s.t_ref) &&
+            is_finite_scalar(s.t_0) && is_finite_scalar(s.t_min) &&
+            is_finite_scalar(s.floor_value) &&
+            primal_value(s.t_ref) > primal_value(s.t_0) &&
             primal_value(s.t_min) > primal_value(s.t_0) &&
             0 <= primal_value(s.floor_value) <= 1 ||
-            throw(ArgumentError("LloydTaylorTempScalar requires t_ref > t_0, t_min > t_0, and floor_value in [0, 1]"))
+            throw(ArgumentError("LloydTaylorTempScalar requires finite parameters, t_ref > t_0, t_min > t_0, and floor_value in [0, 1]"))
         return s
     end
 end
-LloydTaylorTempScalar(fields::Vararg{Real,5}) =
-    LloydTaylorTempScalar{scalar_type(LloydTaylorTempScalar, fields...)}(fields...)
-LloydTaylorTempScalar(; e0::Real, t_ref::Real, t_0::Real, t_min::Real, floor_value::Real = zero(e0)) =
-    LloydTaylorTempScalar(e0, t_ref, t_0, t_min, floor_value)
+function LloydTaylorTempScalar(
+    e0::Real, t_ref::Real, t_0::Real, t_min::Real, floor_value::Real,
+    strict_cutoff::Bool = false,
+)
+    FT = scalar_type(LloydTaylorTempScalar, e0, t_ref, t_0, t_min, floor_value)
+    return LloydTaylorTempScalar{FT}(e0, t_ref, t_0, t_min, floor_value, strict_cutoff)
+end
+LloydTaylorTempScalar(;
+    e0::Real, t_ref::Real, t_0::Real, t_min::Real,
+    floor_value::Real = zero(e0), strict_cutoff::Bool = false,
+) = LloydTaylorTempScalar(e0, t_ref, t_0, t_min, floor_value, strict_cutoff)
 
 """
     TanhQ10TempScalar(; q10_base, q10_amp, t_inflect, t_width, t_ref, t_freeze_gate, freeze_factor)
@@ -315,10 +337,12 @@ struct FreezingRampGate{FT<:Real} <: AbstractTemperatureScalar
     floor_value::FT
     function FreezingRampGate{FT}(fields::Vararg{Any,3}) where {FT<:Real}
         s = new{FT}(continuous_fields(FT, FreezingRampGate{FT}, fields)...)
-        primal_value(s.t_freeze) > 0 &&
+        is_finite_scalar(s.t_freeze) && is_finite_scalar(s.t_full) &&
+            is_finite_scalar(s.floor_value) &&
+            primal_value(s.t_freeze) > 0 &&
             primal_value(s.t_full) > primal_value(s.t_freeze) &&
             0 <= primal_value(s.floor_value) <= 1 ||
-            throw(ArgumentError("FreezingRampGate requires 0 < t_freeze < t_full [K] and floor_value in [0, 1]"))
+            throw(ArgumentError("FreezingRampGate requires finite 0 < t_freeze < t_full [K] and floor_value in [0, 1]"))
         return s
     end
 end
@@ -426,7 +450,12 @@ end
     t_eff = primal_max(temperature, s.t_min)
     lt = exp(s.e0 * (inv(s.t_ref - s.t_0) - inv(t_eff - s.t_0)))
     val = s.floor_value + (one(s.floor_value) - s.floor_value) * lt
-    return primal_value(temperature) > 0 ? val : oftype(val, NaN)
+    t_p = primal_value(temperature)
+    t_p > 0 || return oftype(val, NaN)
+    if s.strict_cutoff && t_p < primal_value(s.t_min)
+        return zero(val)
+    end
+    return val
 end
 
 @inline function temperature_scalar(s::TanhQ10TempScalar, temperature::Real)

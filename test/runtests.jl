@@ -9,6 +9,28 @@ using SoilBiogeochemistry
 using TOML
 using Test
 
+struct _TestCustomExpXi{T<:Real} <: DisorderedKinetics.TemperatureResponse
+    slope::T
+    t_ref::T
+end
+DisorderedKinetics.xi(r::_TestCustomExpXi, T) = exp(r.slope * (T - r.t_ref))
+
+struct _TestCustomModel{T<:Real} <: DisorderedKinetics.CompartmentalModel
+    k1::T
+    k2::T
+    a21::T
+    slope::T
+    t_ref::T
+end
+function DisorderedKinetics.compartmental_matrix(m::_TestCustomModel, T)
+    f = exp(m.slope * (T - m.t_ref))
+    k1t = m.k1 * f
+    k2t = m.k2 * f
+    return [-k1t zero(k1t); m.a21 * k1t -k2t]
+end
+DisorderedKinetics.input_partition(::_TestCustomModel) = [0.7, 0.3]
+DisorderedKinetics.labels(::_TestCustomModel) = ["fast", "slow"]
+
 @testset "SoilBiogeochemistry.jl" begin
     @testset "Package QA (Aqua, ExplicitImports, Docs, Doctests)" begin
         Aqua.test_all(SoilBiogeochemistry)
@@ -1056,6 +1078,875 @@ using Test
                 1.0,
             )
             @test isfinite(d_pe_ad)
+        end
+    end
+
+    @testset "Exact phi_1 integration, RothC self-recycling, PNAS presets & robustness" begin
+        sec_yr = 31557600.0
+        dt_mo = sec_yr / 12.0
+        lam_s = LAMBDA_C14 / sec_yr
+        params = load_soil_reference_params()
+        env_ref = SoilEnvironment(;
+            t_soil = 283.15, t_air = 283.15, theta_liq = 0.28, theta_sat = 0.45,
+            theta_fc = 0.32, theta_wilt = 0.10, psi_mpa = -0.05, o2_scalar = 1.0,
+        )
+        const_mod = MultiplicativeModifier(ConstantTempScalar(1.0))
+
+        # 1. Exact phi_1 constant-input exponential integration matches steady_state_carbon & block expm
+        ep = params["cascades"]["e3sm_ctc_8pool"]
+        A_e3sm = Matrix{Float64}(-1.0 * I, 8, 8)
+        A_e3sm[5, 1] = 1.0 - Float64(ep["rf_l1s1"])
+        A_e3sm[6, 2] = 1.0 - Float64(ep["rf_l2s2"])
+        A_e3sm[7, 3] = 1.0 - Float64(ep["rf_l3s3"])
+        A_e3sm[2, 4] = Float64(ep["cwd_fcel"])
+        A_e3sm[3, 4] = Float64(ep["cwd_flig"])
+        A_e3sm[6, 5] = 1.0 - Float64(ep["rf_s1s2"])
+        A_e3sm[7, 6] = 1.0 - Float64(ep["rf_s2s3"])
+        A_e3sm[8, 7] = 1.0 - Float64(ep["rf_s3s4"])
+        k_e3sm = Float64.(ep["base_rates_yr"]) ./ sec_yr
+        u_e3sm = Float64.(ep["input_fractions"])
+        e3sm = CompartmentalCascade(A_e3sm, k_e3sm, u_e3sm, const_mod, Symbol.(ep["pool_names"]))
+        rothc_25 = rothc_4pool_cascade(
+            Float64; clay_percent = 25.0, dpm_rpm_ratio = 1.44,
+            base_rates_yr = [10.0, 0.3, 0.66, 0.02], seconds_per_year = sec_yr,
+            modifier = const_mod,
+        )
+        clm6_wrap = DisorderedSoilModel(CLM5Model(; vintage = :ctsm6); seconds_per_year = sec_yr)
+        pnas_wrap = pnas_disordered_soil_model(Float64; seconds_per_year = sec_yr)
+
+        lit_1 = 1.0 / sec_yr
+        for mdl in (e3sm, rothc_25, clm6_wrap, pnas_wrap)
+            c_ss = steady_state_carbon(mdl, env_ref, lit_1)
+            c_per = periodic_steady_state_carbon(mdl, fill(env_ref, 12), fill(lit_1, 12), dt_mo)
+            @test isapprox(c_per, c_ss; rtol = 1.0e-12)
+            c_step, rh_step = step_soil_carbon(mdl, c_ss, env_ref, lit_1, dt_mo)
+            @test isapprox(c_step, c_ss; rtol = 1.0e-12)
+            @test isapprox(rh_step, lit_1; rtol = 1.0e-12)
+        end
+
+        # Transient non-equilibrium step matches augmented (n+1)x(n+1) block matrix exponential
+        for mdl in (e3sm, rothc_25, clm6_wrap)
+            B_m = Matrix(compartmental_operator(mdl, env_ref))
+            n_m = size(B_m, 1)
+            u_m = collect(pool_input_fractions(mdl))
+            aug = zeros(Float64, n_m + 1, n_m + 1)
+            aug[1:n_m, 1:n_m] .= B_m .* dt_mo
+            aug[1:n_m, n_m + 1] .= (u_m .* lit_1) .* dt_mo
+            c0_m = [0.15 * i for i in 1:n_m]
+            c_aug = (exp(aug) * vcat(c0_m, 1.0))[1:n_m]
+            c_got, rh_got = step_soil_carbon(mdl, c0_m, env_ref, lit_1, dt_mo)
+            @test isapprox(c_got, c_aug; rtol = 1.0e-12, atol = 1.0e-14)
+            @test isapprox(sum(c_got) - sum(c0_m), (lit_1 - rh_got) * dt_mo; atol = 1.0e-13)
+        end
+
+        # 2. periodic_steady_state_column method = :split vs :exact
+        single_k1 = CompartmentalCascade(reshape([-1.0], 1, 1), [1.0], [1.0], const_mod)
+        single_k0 = CompartmentalCascade(
+            reshape([-1.0], 1, 1), [1.0], [1.0], MultiplicativeModifier(ConstantTempScalar(0.0)),
+        )
+        col_diff2 = VerticalSoilColumn(;
+            base = single_k0, dz = [1.0, 1.0], diffusivity = 1.0, input_weights = [1.0, 0.0],
+        )
+        c_sp, _ = step_soil_column(col_diff2, [1.0 0.0], fill(env_ref, 2), 0.0, 1.0)
+        c_ex, _ = exact_step_soil_column(col_diff2, [1.0 0.0], fill(env_ref, 2), 0.0, 1.0)
+        @test isapprox(vec(c_sp), [2.0 / 3.0, 1.0 / 3.0]; rtol = 1.0e-14)
+        @test isapprox(vec(c_ex), [0.5 * (1.0 + exp(-2.0)), 0.5 * (1.0 - exp(-2.0))]; rtol = 1.0e-13)
+
+        dz_3 = [0.2, 0.6, 1.2]
+        col_dk3 = pnas_vertical_soil_column(Float64; dz = dz_3, n_nodes = 8, seconds_per_year = sec_yr)
+        col_rc3 = VerticalSoilColumn(;
+            base = rothc_25, dz = dz_3, diffusivity = 3.0e-4 / sec_yr,
+            advection = 2.0e-4 / sec_yr, input_weights = surface_and_root_input_weights(dz_3),
+        )
+        @test_throws ArgumentError periodic_steady_state_column(
+            col_dk3, fill(env_ref, 3, 2), fill(lit_1, 2), dt_mo; method = :bogus,
+        )
+        envs_3x4 = [
+            SoilEnvironment(;
+                t_soil = 283.15 + 6.0 * sin(2pi * m / 4) - 0.5 * l,
+                theta_liq = 0.25, theta_sat = 0.45, theta_fc = 0.32, theta_wilt = 0.10, psi_mpa = -0.05,
+            ) for l in 1:3, m in 1:4
+        ]
+        lits_4 = [lit_1 * (1.0 + 0.3 * cos(2pi * m / 4)) for m in 1:4]
+        dt_q = sec_yr / 4.0
+        for col_t in (col_dk3, col_rc3)
+            c_ss_t = steady_state_column(col_t, fill(env_ref, 3), lit_1)
+            c_ex_const = periodic_steady_state_column(
+                col_t, fill(env_ref, 3, 4), fill(lit_1, 4), dt_q; method = :exact,
+            )
+            @test isapprox(c_ex_const, c_ss_t; rtol = 1.0e-11)
+            c_ex_cyc = periodic_steady_state_column(
+                col_t, envs_3x4, lits_4, dt_q; method = :exact,
+            )
+            c_walk = copy(c_ex_cyc)
+            for m in 1:4
+                c_walk, _ = exact_step_soil_column(col_t, c_walk, @view(envs_3x4[:, m]), lits_4[m], dt_q)
+            end
+            @test isapprox(c_walk, c_ex_cyc; rtol = 1.0e-11)
+        end
+
+        # 3. RothC microbial & humus self-recycling (JULES 25% clay steady stock == 9.4208056217 kgC m^-2)
+        @test all(j -> rothc_25.transfer[j, j] == -1.0, 1:4)
+        ret_25 = inv(1.0 + 1.67 * (1.85 + 1.60 * exp(-0.0786 * 25.0)))
+        A_unnorm = Matrix{Float64}(-1.0 * I, 4, 4)
+        A_unnorm[3, :] .+= 0.46 * ret_25
+        A_unnorm[4, :] .+= 0.54 * ret_25
+        B_unnorm = A_unnorm * Diagonal([10.0, 0.3, 0.66, 0.02])
+        u_rc = [1.44, 1.0, 0.0, 0.0] ./ 2.44
+        c_rc_exact = (-B_unnorm) \ u_rc
+        c_rc_got = steady_state_carbon(rothc_25, env_ref, 1.0 / sec_yr)
+        @test isapprox(c_rc_got, c_rc_exact; rtol = 1.0e-14)
+        @test abs(sum(c_rc_got) - 9.4208056217) < 1.0e-10
+        hum_resp_frac = soil_respiration(rothc_25, [0.0, 0.0, 0.0, 1.0], env_ref) / (0.02 / sec_yr)
+        @test isapprox(hum_resp_frac, 1.0 - ret_25; rtol = 1.0e-14)
+
+        # 4. PNAS parameter presets & bottom_boundary = :free_drainage
+        @test haskey(params["disordered_kinetics"], "pnas_2026_illustration")
+        @test haskey(params["disordered_kinetics"], "pnas_2026_cru_global_fit")
+        @test haskey(params["disordered_kinetics"], "pnas_2026_blodgett_cru_fit")
+        @test_throws ArgumentError pnas_dk_model(; preset = :unknown)
+        @test_throws ArgumentError pnas_disordered_soil_model(Float64; preset = :unknown)
+        @test_throws ArgumentError pnas_vertical_soil_column(Float64; preset = :unknown)
+
+        dk_ill = pnas_dk_model(; preset = :illustration)
+        dk_cru = pnas_dk_model(; preset = :cru_global_fit)
+        dk_blo = pnas_dk_model(; preset = :blodgett_cru_fit)
+        @test dk_ill.dist.σE == 5.0
+        @test isapprox(dk_cru.dist.σE, 5.253650685926317; rtol = 1.0e-15)
+        @test isapprox(dk_blo.dist.σE, 5.283381381643809; rtol = 1.0e-15)
+        @test pnas_dk_model(; preset = :cru_global_fit, sigma_ea = 4.8).dist.σE == 4.8
+
+        m_cru = pnas_disordered_soil_model(Float64; preset = :cru_global_fit, seconds_per_year = sec_yr)
+        m_can = pnas_disordered_soil_model(Float64; preset = :canonical, seconds_per_year = sec_yr)
+        @test isapprox(sum(steady_state_carbon(m_cru, env_ref, 0.5 / sec_yr)), 70.954; atol = 0.01)
+        @test isapprox(sum(steady_state_carbon(m_can, env_ref, 0.5 / sec_yr)), 56.115; atol = 0.01)
+
+        col_blo_closed = pnas_vertical_soil_column(
+            Float64; preset = :blodgett_cru_fit, bottom_boundary = :closed, seconds_per_year = sec_yr,
+        )
+        col_blo_open = pnas_vertical_soil_column(
+            Float64; preset = :blodgett_cru_fit, bottom_boundary = :free_drainage, seconds_per_year = sec_yr,
+        )
+        @test_throws ArgumentError VerticalSoilColumn(;
+            base = single_k1, dz = [1.0], diffusivity = 0.0, input_weights = [1.0], bottom_boundary = :invalid,
+        )
+        @test_throws ArgumentError to_disordered_kinetics_column(col_blo_open, fill(env_ref, 14); seconds_per_year = sec_yr)
+        d_closed = column_profile_diagnostics(col_blo_closed, fill(env_ref, 14), 0.30 / sec_yr; lambda_decay = lam_s, seconds_per_unit = sec_yr)
+        d_open = column_profile_diagnostics(col_blo_open, fill(env_ref, 14), 0.30 / sec_yr; lambda_decay = lam_s, seconds_per_unit = sec_yr)
+        @test iszero(d_closed.bottom_leaching)
+        @test d_open.bottom_leaching > 0.0
+        @test isapprox(sum(d_open.layer_respiration) + d_open.bottom_leaching, 0.30; rtol = 1.0e-12)
+        @test d_open.soc_density[14] < 0.5 * d_closed.soc_density[14]
+
+        # Open-bottom 1-layer and multi-layer step_soil_column! & exact_step_soil_column budgets
+        col_1_open = VerticalSoilColumn(;
+            base = single_k1, dz = [1.0], diffusivity = 0.0, advection = 0.5,
+            input_weights = [1.0], bottom_boundary = :free_drainage,
+        )
+        c1_ss_open = steady_state_column(col_1_open, [env_ref], 3.0)
+        @test isapprox(c1_ss_open[1, 1], 2.0; rtol = 1.0e-14) # 3 / (k=1 + v/dz=0.5) = 2
+        c1_ex_o, rh1_ex_o = exact_step_soil_column(col_1_open, c1_ss_open, [env_ref], 3.0, 2.0)
+        @test isapprox(c1_ex_o[1, 1], 2.0; rtol = 1.0e-13)
+        @test isapprox(rh1_ex_o, 2.0; rtol = 1.0e-13) # Rh = k*C = 2, leaching = 0.5*C = 1
+        c1_sp_o, rh1_sp_o = step_soil_column(col_1_open, [4.0;;], [env_ref], 1.5, 0.5)
+        leach_1 = 0.5 * c1_sp_o[1, 1]
+        @test isapprox(c1_sp_o[1, 1] - 4.0, (1.5 - rh1_sp_o - leach_1) * 0.5; atol = 1.0e-14)
+        # Upward flow produces zero bottom leaching
+        V_up = vertical_transport_matrix(col_1_open; advection_scale = -1.0)
+        @test iszero(V_up[1, 1])
+
+        # 5. Reversing advection donor-rate averaging (diagonal and coupled cascades)
+        for base_rev in (
+            single_k1,
+            CompartmentalCascade([-1.0 0.0; 0.4 -1.0], [1.0, 0.5], [1.0, 0.0], const_mod),
+        )
+            col_rev = VerticalSoilColumn(;
+                base = base_rev, dz = [1.0, 1.0], diffusivity = 0.0,
+                advection = 1.0, input_weights = [1.0, 0.0],
+            )
+            E_rev = fill(env_ref, 2, 2)
+            s_rev = [1.0, -1.0]
+            prof_rev = column_profile_diagnostics(col_rev, E_rev, 1.0; advection_scales = s_rev)
+            B_avg = 0.5 * (column_operator(col_rev, E_rev[:, 1]; advection_scale = 1.0) +
+                           column_operator(col_rev, E_rev[:, 2]; advection_scale = -1.0))
+            u_col = vcat(collect(pool_input_fractions(base_rev)), zeros(npools(base_rev)))
+            expected_layer = vec(sum(reshape((-B_avg) \ u_col, npools(base_rev), 2); dims = 1))
+            @test isapprox(prof_rev.layer_stock, expected_layer; rtol = 1.0e-13)
+            if base_rev === single_k1
+                @test isapprox(prof_rev.layer_stock, [0.75, 0.25]; rtol = 1.0e-14)
+            end
+        end
+
+        # 6. Routed pool_activation_energies & DisorderedSoilWrapper include_gate
+        env_split_t = SoilEnvironment(;
+            t_soil = 295.15, t_air = 283.15, t_top_soil = 280.15,
+            theta_liq = 0.28, theta_sat = 0.45, theta_fc = 0.32, theta_wilt = 0.10, psi_mpa = -0.05,
+        )
+        q2 = Q10TempScalar(2.0, 283.15, 273.15, 2.0)
+        ea_air_expected = R_GAS * 283.15^2 * log(2.0) / 10.0
+        ea_soil_expected = R_GAS * 295.15^2 * log(2.0) / 10.0
+        cas_air = CompartmentalCascade(
+            reshape([-1.0], 1, 1), [1.0e-7], [1.0],
+            MultiplicativeModifier(q2, NoMoistureScalar(), NoOxygenScalar(), AirTempRouting()),
+        )
+        @test isapprox(pool_activation_energies(cas_air, env_split_t)[1], ea_air_expected; rtol = 1.0e-7)
+
+        cas_mixed = CompartmentalCascade(
+            [-1.0 0.0; 0.0 -1.0], [1.0e-7, 1.0e-8], [0.5, 0.5],
+            SoilBiogeochemistry.AbstractRateModifier[
+                MultiplicativeModifier(q2, NoMoistureScalar(), NoOxygenScalar(), AirTempRouting()),
+                MultiplicativeModifier(q2, NoMoistureScalar(), NoOxygenScalar(), SoilTempRouting()),
+            ],
+        )
+        ea_mix = pool_activation_energies(cas_mixed, env_split_t)
+        @test isapprox(ea_mix[1], ea_air_expected; rtol = 1.0e-7)
+        @test isapprox(ea_mix[2], ea_soil_expected; rtol = 1.0e-7)
+
+        cas_gate = CompartmentalCascade(
+            reshape([-1.0], 1, 1), [1.0e-7], [1.0],
+            MultiplicativeModifier(q2, NoMoistureScalar(), NoOxygenScalar(), TopLayerFreezeGateRouting(273.15)),
+        )
+        env_gate_shut = SoilEnvironment(;
+            t_soil = 295.15, t_air = 283.15, t_top_soil = 270.15,
+            theta_liq = 0.28, theta_sat = 0.45, theta_fc = 0.32, theta_wilt = 0.10, psi_mpa = -0.05,
+        )
+        @test iszero(pool_activation_energies(cas_gate, env_gate_shut; include_gate = true)[1])
+        @test isapprox(pool_activation_energies(cas_gate, env_gate_shut; include_gate = false)[1], ea_soil_expected; rtol = 1.0e-7)
+
+        dk_air = DisorderedSoilModel(
+            CLM5Model(; vintage = :ctsm6, ξ = Q10Xi(2.0; Tref = 283.15));
+            routing = AirTempRouting(), seconds_per_year = sec_yr,
+        )
+        @test all(e -> isapprox(e, ea_air_expected; rtol = 1.0e-7), pool_activation_energies(dk_air, env_split_t))
+
+        env_ramp = SoilEnvironment(;
+            t_soil = 275.65, theta_liq = 0.28, theta_sat = 0.45,
+            theta_fc = 0.32, theta_wilt = 0.10, psi_mpa = -0.05,
+        )
+        ea_int = pool_activation_energies(pnas_wrap, env_ramp) # default include_gate = false
+        ea_eff = pool_activation_energies(pnas_wrap, env_ramp; include_gate = true)
+        gate_shift = R_GAS * 275.65^2 * (0.2 / 0.5)
+        @test isapprox(ea_int, pnas_wrap.node_ea; rtol = 1.0e-15)
+        @test isapprox(ea_eff, pnas_wrap.node_ea .+ gate_shift; rtol = 1.0e-7)
+
+        # 7. Buffer aliasing (exact identity & overlapping SubArray views)
+        c_src2 = [1.0, 5.0]
+        cas_2 = CompartmentalCascade(
+            [-1.0 0.0; 0.45 -1.0], [1.0e-7, 1.0e-8], [0.8, 0.2],
+            MultiplicativeModifier(q2),
+        )
+        c_ref2, rh_ref2 = step_soil_carbon(cas_2, c_src2, env_ref, 1.0e-5, 30.0 * 86400.0)
+        c_ali2 = copy(c_src2)
+        _, rh_ali2 = step_soil_carbon!(c_ali2, cas_2, c_ali2, env_ref, 1.0e-5, 30.0 * 86400.0)
+        @test c_ali2 == c_ref2 && rh_ali2 == rh_ref2
+        buf2 = [1.0, 5.0, 99.0]
+        _, rh_ov2 = step_soil_carbon!(view(buf2, 2:3), cas_2, view(buf2, 1:2), env_ref, 1.0e-5, 30.0 * 86400.0)
+        @test buf2[2:3] == c_ref2 && rh_ov2 == rh_ref2
+
+        dk_diag3 = DisorderedSoilModel(ParallelPools([0.5, 0.1, 0.01], [0.5, 0.3, 0.2]); seconds_per_year = sec_yr)
+        c_ref3, rh_ref3 = step_soil_carbon(dk_diag3, [1.0, 2.0, 3.0], env_ref, 1.0e-6, sec_yr)
+        buf3 = [1.0, 2.0, 3.0, 99.0]
+        _, rh_ov3 = step_soil_carbon!(view(buf3, 2:4), dk_diag3, view(buf3, 1:3), env_ref, 1.0e-6, sec_yr)
+        @test buf3[2:4] == c_ref3 && rh_ov3 == rh_ref3
+
+        c_clm0 = fill(0.5, npools(clm6_wrap))
+        c_clm_ref, rh_clm_ref = step_soil_carbon(clm6_wrap, c_clm0, env_ref, 1.0e-6, dt_mo)
+        c_clm_ali = copy(c_clm0)
+        _, rh_clm_ali = step_soil_carbon!(c_clm_ali, clm6_wrap, c_clm_ali, env_ref, 1.0e-6, dt_mo)
+        @test c_clm_ali == c_clm_ref && rh_clm_ali == rh_clm_ref
+
+        col_ov = VerticalSoilColumn(;
+            base = single_k1, dz = [1.0, 1.0], diffusivity = 0.0, input_weights = [0.5, 0.5],
+        )
+        a_ref = reshape([1.0, 3.0], 1, 2)
+        c_col_ref, rh_col_ref = step_soil_column(col_ov, a_ref, fill(env_ref, 2), 0.0, 1.0)
+        a_ov = reshape([1.0, 3.0, 5.0], 1, 3)
+        _, rh_col_ov = step_soil_column!(view(a_ov, :, 2:3), col_ov, view(a_ov, :, 1:2), fill(env_ref, 2), 0.0, 1.0)
+        @test a_ov[:, 2:3] == c_col_ref && rh_col_ov == rh_col_ref
+        a_id = copy(a_ref)
+        _, rh_col_id = step_soil_column!(a_id, col_ov, a_id, fill(env_ref, 2), 0.0, 1.0)
+        @test a_id == c_col_ref && rh_col_id == rh_col_ref
+
+        # 8. Float32 seasonal spin-up nonnegativity & ultra-slow pools
+        mk_env_t(F) = SoilEnvironment(;
+            t_soil = F(28315) / F(100), theta_liq = F(28) / F(100), theta_sat = F(45) / F(100),
+            theta_fc = F(32) / F(100), theta_wilt = F(10) / F(100), psi_mpa = -F(5) / F(100),
+        )
+        col_f32 = pnas_vertical_soil_column(Float32; dz = Float32[1, 1], n_nodes = 28)
+        col_f64 = pnas_vertical_soil_column(Float64; dz = Float64[1, 1], n_nodes = 28)
+        for meth in (:split, :exact)
+            orb32 = periodic_steady_state_column(
+                col_f32, fill(mk_env_t(Float32), 2, 12),
+                fill(0.2f0 / 31557600.0f0, 12), 31557600.0f0 / 12.0f0; method = meth,
+            )
+            orb64 = periodic_steady_state_column(
+                col_f64, fill(mk_env_t(Float64), 2, 12),
+                fill(0.2 / 31557600.0, 12), 31557600.0 / 12.0; method = meth,
+            )
+            @test eltype(orb32) === Float32
+            @test all(isfinite, orb32) && all(>(0.0f0), orb32)
+            @test isapprox(Float64.(orb32), orb64; rtol = 5.0e-4)
+        end
+        slow_f32 = CompartmentalCascade(
+            reshape(Float32[-1], 1, 1), Float32[1.0f-9], Float32[1],
+            MultiplicativeModifier(ConstantTempScalar(1.0f0)),
+        )
+        c_slow_f32 = periodic_steady_state_carbon(slow_f32, [mk_env_t(Float32)], Float32[1.0f0], 1.0f0)
+        @test eltype(c_slow_f32) === Float32 && isapprox(c_slow_f32[1], 1.0f9; rtol = 1.0f-5)
+
+        # 9. OffsetArray pool & layer axes (positive and negative offsets)
+        for rng in (0:1, -3:-2, 4:5)
+            ao = OffsetArray([-1.0 0.0; 0.25 -1.0], rng, rng)
+            ko = OffsetArray([1.0, 2.0], rng)
+            uo = OffsetArray([1.0, 0.0], rng)
+            mo = CompartmentalCascade(ao, ko, uo, const_mod)
+            css_o = steady_state_carbon(mo, env_ref, 1.0)
+            @test axes(css_o) == (rng,)
+            @test isapprox(parent(css_o), [1.0, 0.125]; rtol = 1.0e-14)
+            @test isapprox(steady_transit_time(mo, env_ref), 1.125; rtol = 1.0e-14)
+            @test isapprox(steady_mean_age(mo, env_ref), (1.0 + 0.125 * 1.5) / 1.125; rtol = 1.0e-14)
+            @test isfinite(steady_age_amplification(mo, env_ref))
+            @test isfinite(steady_radiocarbon_modern(mo, env_ref, 0.01))
+            cper_o = periodic_steady_state_carbon(mo, [env_ref], [1.0], 1.0)
+            @test axes(cper_o) == (rng,)
+            @test isapprox(parent(cper_o), [1.0, 0.125]; rtol = 1.0e-13)
+            col_o = VerticalSoilColumn(;
+                base = mo, dz = OffsetArray([1.0], -1:-1), diffusivity = 0.0,
+                input_weights = OffsetArray([1.0], 2:2),
+            )
+            @test isapprox(vec(steady_state_column(col_o, [env_ref], 1.0)), [1.0, 0.125]; rtol = 1.0e-14)
+            dk_o = to_disordered_kinetics_model(mo, env_ref; seconds_per_year = 1.0)
+            @test isapprox(mean_age(dk_o, 283.15), steady_mean_age(mo, env_ref); rtol = 1.0e-13)
+        end
+
+        # 10. to_disordered_kinetics_model & to_disordered_kinetics_column preserve per-pool modifiers & gates
+        mods_het = [
+            MultiplicativeModifier(Q10TempScalar(2.0, 283.15, 273.15, 2.0)),
+            MultiplicativeModifier(Q10TempScalar(3.0, 283.15, 273.15, 3.0)),
+        ]
+        cas_het = CompartmentalCascade([-1.0 0.0; 0.0 -1.0], [1.0, 1.0], [0.5, 0.5], mods_het)
+        dk_het = to_disordered_kinetics_model(cas_het, env_ref; seconds_per_year = 1.0)
+        @test isapprox(diag(compartmental_matrix(dk_het, 293.15)), [-2.0, -3.0]; rtol = 1.0e-14)
+        @test isapprox(diag(compartmental_matrix(dk_het, 273.15)), [-0.5, -1.0 / 3.0]; rtol = 1.0e-14)
+        mods_gate = SoilBiogeochemistry.AbstractRateModifier[
+            MultiplicativeModifier(q2, NoMoistureScalar(), NoOxygenScalar(), TopLayerFreezeGateRouting(273.15)),
+            CappedModifier(MultiplicativeModifier(Q10TempScalar(3.0, 283.15, 273.15, 3.0)), 1.5),
+        ]
+        cas_het_g = CompartmentalCascade([-1.0 0.0; 0.4 -1.0], [1.0, 0.5], [0.8, 0.2], mods_gate)
+        dk_het_g = to_disordered_kinetics_model(cas_het_g, env_ref; seconds_per_year = 1.0)
+        @test iszero(compartmental_matrix(dk_het_g, 270.0)[1, 1])
+        @test isapprox(compartmental_matrix(dk_het_g, 293.15)[2, 2], -0.75; rtol = 1.0e-14)
+        col_het = VerticalSoilColumn(;
+            base = cas_het, dz = [0.5, 0.5], diffusivity = 1.0e-3, input_weights = [0.7, 0.3],
+        )
+        dk_col_het = to_disordered_kinetics_column(col_het, [env_ref, env_ref]; seconds_per_year = 1.0)
+        @test isapprox(
+            layer_mean_age(dk_col_het, [293.15, 283.15]),
+            column_profile_diagnostics(
+                col_het,
+                [
+                    SoilEnvironment(; t_soil = 293.15, theta_liq = 0.28, theta_sat = 0.45, theta_fc = 0.32, theta_wilt = 0.10, psi_mpa = -0.05),
+                    env_ref,
+                ],
+                1.0,
+            ).layer_mean_age;
+            rtol = 1.0e-12,
+        )
+
+        # 11. Generic DisorderedKinetics _xi_typed and _dk_operator_scaled: BigFloat & nested Dual Hessian
+        custom_xi = _TestCustomExpXi(0.07, 283.15)
+        custom_pp = ParallelPools([0.5, 0.1], [0.6, 0.4]; ξ = custom_xi)
+        custom_cm = _TestCustomModel(0.5, 0.1, 0.4, 0.07, 283.15)
+        setprecision(BigFloat, 256) do
+            m_pp_bf = DisorderedSoilModel(custom_pp; seconds_per_year = BigFloat(1))
+            m_cm_bf = DisorderedSoilModel(custom_cm; seconds_per_year = BigFloat(1))
+            env_bf(t) = SoilEnvironment(;
+                t_soil = t, theta_liq = BigFloat(1) / BigFloat(4), theta_sat = BigFloat(45) / BigFloat(100),
+                theta_fc = BigFloat(3) / BigFloat(10), theta_wilt = BigFloat(1) / BigFloat(10),
+                psi_mpa = -BigFloat(5) / BigFloat(100),
+            )
+            t0_b = BigFloat(290)
+            eps_b = BigFloat(10) ^ (-25)
+            for mb in (m_pp_bf, m_cm_bf)
+                r0 = soil_respiration(mb, BigFloat[1, 2], env_bf(t0_b))
+                r1 = soil_respiration(mb, BigFloat[1, 2], env_bf(t0_b + eps_b))
+                @test r1 != r0
+                # Exact 2nd derivative of r(T) = r0 * exp(slope * (T - t0)) is slope^2 * r0
+                d2_b = ForwardDiff.derivative(
+                    t -> ForwardDiff.derivative(u -> soil_respiration(mb, BigFloat[1, 2], env_bf(u)), t),
+                    t0_b,
+                )
+                @test isapprox(d2_b, BigFloat(0.07)^2 * r0; rtol = BigFloat(10)^(-50))
+            end
+        end
+        for mdl_f32 in (
+            DisorderedSoilModel(custom_pp; seconds_per_year = 1.0f0),
+            DisorderedSoilModel(custom_cm; seconds_per_year = 1.0f0),
+        )
+            f_rh32(x) = soil_respiration(
+                mdl_f32, Float32[1, 2],
+                SoilEnvironment(;
+                    t_soil = x[1], theta_liq = 0.25f0, theta_sat = 0.45f0,
+                    theta_fc = 0.30f0, theta_wilt = 0.10f0, psi_mpa = -0.05f0,
+                ),
+            )
+            r0_32 = f_rh32(Float32[290.0f0])
+            H_32 = ForwardDiff.hessian(f_rh32, Float32[290.0f0])
+            @test eltype(H_32) === Float32
+            @test isapprox(H_32[1, 1], Float32(0.07^2) * r0_32; rtol = 1.0f-5)
+        end
+
+        # 12. is_finite_scalar on Dual partials, abstract container precision, strict nonnegativity,
+        #     SoilEnvironment validation, DAMM dry ceiling and zero-input derivative, primal-zero AD,
+        #     DomainError, empty layers, LloydTaylor strict_cutoff, and exact BigFloat rationals
+        @test !SoilBiogeochemistry.is_finite_scalar(ForwardDiff.Dual(1.0, NaN))
+        @test !SoilBiogeochemistry.is_finite_scalar(ForwardDiff.Dual(1.0, Inf))
+        @test !SoilBiogeochemistry.is_finite_scalar(
+            ForwardDiff.Dual(ForwardDiff.Dual(1.0, 0.0), ForwardDiff.Dual(0.0, NaN)),
+        )
+        @test SoilBiogeochemistry.is_finite_scalar(ForwardDiff.Dual(1.0, 2.0))
+        @test_throws ArgumentError ConstantTempScalar(ForwardDiff.Dual(1.0, NaN))
+        @test_throws ArgumentError SoilEnvironment(;
+            t_soil = ForwardDiff.Dual(290.0, NaN), theta_liq = 0.2, theta_sat = 0.45,
+            theta_fc = 0.3, theta_wilt = 0.1, psi_mpa = -0.05,
+        )
+        @test_throws MethodError CompartmentalCascade(
+            [-1.0 0.0; 0.0 -1.0], [1.0e-7, 1.0e-8], [0.5, 0.5],
+            SoilBiogeochemistry.AbstractRateModifier[
+                MultiplicativeModifier(ConstantTempScalar(1.0f0)),
+                MultiplicativeModifier(ConstantTempScalar(1.0)),
+            ],
+        )
+        @test_throws ArgumentError CompartmentalCascade(
+            Float32[-1 0; -0.0003 -1], ones(Float32, 2), Float32[1, 0],
+            MultiplicativeModifier(ConstantTempScalar(1.0f0)),
+        )
+        @test_throws ArgumentError SoilEnvironment(;
+            t_soil = -5.0, theta_liq = 0.2, theta_sat = 0.45,
+            theta_fc = 0.3, theta_wilt = 0.1, psi_mpa = -0.05,
+        )
+        @test_throws ArgumentError SoilEnvironment(;
+            t_soil = 290.0, theta_liq = -0.01, theta_sat = 0.45,
+            theta_fc = 0.3, theta_wilt = 0.1, psi_mpa = -0.05,
+        )
+        @test_throws ArgumentError SoilEnvironment(;
+            t_soil = 290.0, theta_liq = 0.2, theta_sat = 0.45,
+            theta_fc = 0.05, theta_wilt = 0.1, psi_mpa = -0.05,
+        )
+        @test_throws ArgumentError SoilEnvironment(;
+            t_soil = 290.0, theta_liq = 0.2, theta_sat = 0.45,
+            theta_fc = 0.50, theta_wilt = 0.1, psi_mpa = -0.05,
+        )
+        env_fc0 = SoilEnvironment(;
+            t_soil = 290.0, theta_liq = 0.0, theta_sat = 0.45,
+            theta_fc = 0.0, theta_wilt = 0.0, psi_mpa = -1.0,
+        )
+        @test moisture_scalar(DualMonodMoisture(0.5, 0.05, 0.2, 0.8, 0.6, 0.4), env_fc0) == 0.2
+
+        damm_u = DAMMSoilModel(1.0, 19800.0, 283.15, 8.314462618, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0)
+        env_dry = SoilEnvironment(;
+            t_soil = 283.15, theta_liq = 0.0, theta_sat = 0.45,
+            theta_fc = 0.32, theta_wilt = 0.10, psi_mpa = -2.0,
+        )
+        @test iszero(damm_max_respiration(damm_u, env_dry))
+        @test iszero(steady_state_carbon(damm_u, env_dry, 0.0))
+        d_damm_0 = ForwardDiff.derivative(j -> steady_state_carbon(damm_u, env_ref, j), 0.0)
+        expected_slope = 1.0 / (0.28^3 * damm_max_respiration(damm_u, env_ref))
+        @test isapprox(d_damm_0, expected_slope; rtol = 1.0e-14)
+
+        col_s1 = VerticalSoilColumn(; base = single_k1, dz = [1.0], diffusivity = 0.0, input_weights = [1.0])
+        @test isapprox(ForwardDiff.derivative(j -> steady_state_column(col_s1, [env_ref], j)[1], 0.0), 1.0; rtol = 1.0e-14)
+        @test isapprox(
+            ForwardDiff.derivative(j -> periodic_steady_state_column(col_s1, fill(env_ref, 1, 1), [j], 1.0)[1], 0.0),
+            1.0; rtol = 1.0e-14,
+        )
+        d_pool2 = ForwardDiff.derivative(x -> begin
+            mx = CompartmentalCascade(
+                [-one(x) zero(x); x -one(x)], [one(x), one(x)], [one(x), zero(x)], const_mod,
+            )
+            steady_state_column(
+                VerticalSoilColumn(; base = mx, dz = [1.0], diffusivity = 0.0, input_weights = [1.0]),
+                [env_ref], 1.0,
+            )[2]
+        end, 0.0)
+        @test isapprox(d_pool2, 1.0; rtol = 1.0e-14)
+
+        # DomainError on singular operators
+        mod_zero_gate = MultiplicativeModifier(FreezingRampGate(273.15, 278.15, 0.0))
+        cas_frozen = CompartmentalCascade(reshape([-1.0], 1, 1), [1.0], [1.0], mod_zero_gate)
+        env_cold = SoilEnvironment(;
+            t_soil = 268.15, theta_liq = 0.1, theta_sat = 0.45,
+            theta_fc = 0.32, theta_wilt = 0.10, psi_mpa = -0.1,
+        )
+        @test_throws DomainError steady_state_carbon(cas_frozen, env_cold, 1.0)
+        @test_throws DomainError periodic_steady_state_carbon(cas_frozen, [env_cold], [1.0], 1.0)
+        cas_cycle = CompartmentalCascade([-1.0 1.0; 1.0 -1.0], [1.0, 1.0], [1.0, 0.0], const_mod)
+        @test_throws DomainError steady_state_carbon(cas_cycle, env_ref, 1.0)
+        dk_frozen = DisorderedSoilModel(
+            ParallelPools([1.0], [1.0]); temperature_gate = FreezingRampGate(273.15, 278.15, 0.0),
+            seconds_per_year = 1.0,
+        )
+        @test_throws DomainError steady_state_carbon(dk_frozen, env_cold, 1.0)
+        @test_throws DomainError periodic_steady_state_carbon(dk_frozen, [env_cold], [1.0], 1.0)
+
+        # Empty disconnected layer Δ14C / age validity masks
+        col_disc = VerticalSoilColumn(;
+            base = single_k1, dz = [1.0, 1.0], diffusivity = 0.0,
+            advection = 0.0, input_weights = [1.0, 0.0],
+        )
+        d_disc = column_profile_diagnostics(col_disc, fill(env_ref, 2), 1.0)
+        @test d_disc.has_stock == [true, false]
+        @test d_disc.has_respiration == [true, false]
+        @test isfinite(d_disc.bulk_delta14c[1]) && isnan(d_disc.bulk_delta14c[2])
+        @test isnan(d_disc.bulk_f14c[2]) && isnan(d_disc.respired_delta14c[2])
+        @test isnan(d_disc.layer_mean_age[2]) && isnan(d_disc.mean_ea_stock[2])
+
+        # LloydTaylorTempScalar strict_cutoff (LPJmL)
+        lt_clamp = LloydTaylorTempScalar(308.56, 283.15, 217.13, 233.15, 0.0)
+        lt_strict = LloydTaylorTempScalar(308.56, 283.15, 217.13, 233.15, 0.0, true)
+        lt_strict_kw = LloydTaylorTempScalar(; e0 = 308.56, t_ref = 283.15, t_0 = 217.13, t_min = 233.15, strict_cutoff = true)
+        @test lt_strict == lt_strict_kw
+        @test temperature_scalar(lt_strict, 233.15) == temperature_scalar(lt_clamp, 233.15) > 0.0
+        @test temperature_scalar(lt_clamp, 232.15) == temperature_scalar(lt_clamp, 233.15) > 0.0
+        @test iszero(temperature_scalar(lt_strict, 232.15))
+        @test isnan(temperature_scalar(lt_strict, 0.0))
+        @test params["temperature"]["lpjml_lloyd_taylor"]["strict_cutoff"] == true
+
+        # BigFloat exact decimal rational precision in presets
+        setprecision(BigFloat, 256) do
+            cp_b = BigFloat(20)
+            rc_b = rothc_4pool_cascade(
+                BigFloat; clay_percent = cp_b, dpm_rpm_ratio = BigFloat(144) / BigFloat(100),
+                base_rates_yr = BigFloat[10, BigFloat(3) / BigFloat(10), BigFloat(66) / BigFloat(100), BigFloat(2) / BigFloat(100)],
+                seconds_per_year = BigFloat(31557600),
+                modifier = MultiplicativeModifier(ConstantTempScalar(one(BigFloat))),
+            )
+            x_exact = parse(BigFloat, "1.67") * (
+                parse(BigFloat, "1.85") + parse(BigFloat, "1.60") * exp(parse(BigFloat, "-0.0786") * cp_b)
+            )
+            fbio_exact = parse(BigFloat, "0.46") / (one(BigFloat) + x_exact)
+            @test abs(rc_b.transfer[3, 1] - fbio_exact) < BigFloat(10) ^ (-70)
+
+            m_cru_b = pnas_disordered_soil_model(BigFloat; preset = :cru_global_fit, seconds_per_year = BigFloat(31557600))
+            sig_exact = parse(BigFloat, "5.253650685926317")
+            r_b = parse(BigFloat, "0.008314462618")
+            t_b = parse(BigFloat, "283.15")
+            env_b = SoilEnvironment(;
+                t_soil = t_b, theta_liq = BigFloat(1) / BigFloat(4), theta_sat = BigFloat(45) / BigFloat(100),
+                theta_fc = BigFloat(3) / BigFloat(10), theta_wilt = BigFloat(1) / BigFloat(10),
+                psi_mpa = -BigFloat(5) / BigFloat(100),
+            )
+            m_cru_b60 = pnas_disordered_soil_model(
+                BigFloat; preset = :cru_global_fit, n_nodes = 60, seconds_per_year = BigFloat(31557600),
+            )
+            @test abs(steady_age_amplification(m_cru_b60, env_b) - exp((sig_exact / (r_b * t_b))^2)) /
+                  exp((sig_exact / (r_b * t_b))^2) < BigFloat(10) ^ (-35)
+            @test m_cru_b.gas_constant == r_b
+        end
+
+        # 13. Independent review regressions: defect squaring, adapter dispatch, Dual{Float32}
+        #     promotion, zero-velocity AD, DAMM large-step positivity, ParallelPools gate Ea,
+        #     expm_affine guards, _expm_integral_action compat, layer-uniformity probes, finiteness
+        @testset "Defect squaring, zero-velocity AD & extension edge cases" begin
+            # _expm_integral_action compatibility helper
+            B_cmp = [-0.8 0.1; 0.4 -0.2]
+            w_cmp = [0.3, -0.1]
+            _, _, Psi_cmp = SoilBiogeochemistry.expm_affine_operators(B_cmp, 2.5)
+            @test isapprox(
+                SoilBiogeochemistry._expm_integral_action(B_cmp, w_cmp, 2.5),
+                Psi_cmp * w_cmp;
+                rtol = 1.0e-14,
+            )
+
+            # Stiff scaling-and-squaring slow-mode preservation (Float32 & Float64)
+            B_stiff32 = Float32[-1.0 0.0; 0.5 -1.0e-7]
+            P32, D32, Psi32 = SoilBiogeochemistry.expm_affine_operators(B_stiff32, 1.0f9)
+            @test isapprox(P32[2, 2], 0.0f0; atol = 1.0f-6)
+            @test isapprox(D32[2, 2], -1.0f0; rtol = 1.0f-5)
+            @test isapprox(Psi32[2, 2], 1.0f7; rtol = 1.0f-4)
+            cn32, rhm32 = SoilBiogeochemistry.expm_affine_step(
+                B_stiff32, Float32[0.5, 1.0e-7], Float32[1.0, 2.0], Float32[0.3, 0.0], 1.0f9,
+            )
+            @test isapprox(cn32[1], 0.3f0; rtol = 1.0f-5)
+            @test isapprox(cn32[2], 1.5f6; rtol = 1.0f-4)
+            @test isapprox((sum(cn32) - 3.0f0) + rhm32, 0.3f0 * 1.0f9; rtol = 1.0f-4)
+            # Fast-mode decay with c0 >> v_j preserves small equilibrium tail
+            cn_tail, _ = SoilBiogeochemistry.expm_affine_step(
+                fill(-10.0f0, 1, 1), Float32[10.0], Float32[100.0], Float32[1.0e-9], 10.0f0,
+            )
+            @test isapprox(cn_tail[1], 1.0f-10; rtol = 1.0f-5)
+
+            B_stiff64 = [-1.0 0.0; 0.5 -1.0e-17]
+            P64, D64, Psi64 = SoilBiogeochemistry.expm_affine_operators(B_stiff64, 1.0e18)
+            @test isapprox(P64[2, 2], exp(-10.0); rtol = 1.0e-11)
+            @test isapprox(D64[2, 2], expm1(-10.0); rtol = 1.0e-12)
+            @test isapprox(Psi64[2, 2], -expm1(-10.0) / 1.0e-17; rtol = 1.0e-12)
+
+            # Public expm_affine_* input validation, OffsetMatrix, and heterogeneous Dual
+            @test_throws DimensionMismatch SoilBiogeochemistry.expm_affine_operators(ones(3, 2), 1.0)
+            @test_throws DimensionMismatch SoilBiogeochemistry.expm_affine_step(
+                B_cmp, [0.4], [1.0, 1.0], [0.1, 0.1], 1.0,
+            )
+            @test_throws DomainError SoilBiogeochemistry.expm_affine_operators([-1.0 0.0; 0.0 -1.0], Inf)
+            @test_throws DomainError SoilBiogeochemistry.expm_affine_operators(fill(-2.0f38, 1, 1), 1.0f0)
+            @test_throws MethodError SoilBiogeochemistry.expm_affine_operators(B_cmp, 1)
+            B_off = OffsetArray(B_cmp, 0:1, 0:1)
+            P_off, D_off, Psi_off = SoilBiogeochemistry.expm_affine_operators(B_off, 2.5)
+            @test isapprox(Psi_off, Psi_cmp; rtol = 1.0e-14)
+            @test axes(P_off) == (Base.OneTo(2), Base.OneTo(2))
+            @test axes(D_off) == (Base.OneTo(2), Base.OneTo(2))
+            dpsi = ForwardDiff.derivative(
+                t -> SoilBiogeochemistry.expm_affine_operators([-0.5;;], t)[3][1, 1],
+                2.0,
+            )
+            @test isapprox(dpsi, exp(-1.0); rtol = 1.0e-14)
+            # Large-x complement derivative does not cancel to zero
+            dom_dx = ForwardDiff.derivative(x -> SoilBiogeochemistry._phi1_and_complement(x, 1.0)[2], 1.0e12)
+            @test isapprox(dom_dx, 1.0e-24; rtol = 1.0e-12)
+
+            # SoilBGCCompartmentalAdapter with Float64 and Int temperatures on Float32/BigFloat models
+            env32 = SoilEnvironment(;
+                t_soil = 288.15f0, theta_liq = 0.25f0, theta_sat = 0.45f0,
+                theta_fc = 0.30f0, theta_wilt = 0.10f0, psi_mpa = -0.05f0,
+            )
+            adp32 = to_disordered_kinetics_model(
+                pnas_disordered_soil_model(Float32; n_nodes = 4), env32; name = "pnas32",
+            )
+            B_adp_f64 = DisorderedKinetics.compartmental_matrix(adp32, 293.15)
+            @test B_adp_f64 isa Diagonal{Float64}
+            @test all(isfinite, B_adp_f64.diag)
+            @test DisorderedKinetics.compartmental_matrix(adp32, 293) isa Diagonal{Float64}
+            @test isfinite(DisorderedKinetics.mean_age(adp32, 293.15))
+            pp_c32 = CompartmentalCascade(
+                Float32[-1 0; 0 -1], Float32[1.0e-7, 2.0e-8], Float32[0.5, 0.5],
+                [
+                    MultiplicativeModifier(Q10TempScalar(; q10 = 2.0f0, t_ref = 283.15f0)),
+                    MultiplicativeModifier(Q10TempScalar(; q10 = 1.5f0, t_ref = 283.15f0)),
+                ],
+            )
+            adp_pp32 = to_disordered_kinetics_model(pp_c32, env32)
+            @test DisorderedKinetics.compartmental_matrix(adp_pp32, 293.15) isa Diagonal{Float64}
+            env_bf = SoilEnvironment(;
+                t_soil = BigFloat(288), theta_liq = BigFloat(1) / BigFloat(4),
+                theta_sat = BigFloat(45) / BigFloat(100), theta_fc = BigFloat(3) / BigFloat(10),
+                theta_wilt = BigFloat(1) / BigFloat(10), psi_mpa = -BigFloat(5) / BigFloat(100),
+            )
+            adp_bf = to_disordered_kinetics_model(
+                pnas_disordered_soil_model(BigFloat; n_nodes = 4, seconds_per_year = BigFloat(31557600)),
+                env_bf,
+            )
+            @test DisorderedKinetics.compartmental_matrix(adp_bf, 293.15) isa Diagonal{Float64}
+
+            # Dual{Float32} working-precision promotion in periodic_steady_state_column
+            c32_col = pnas_vertical_soil_column(Float32; dz = Float32[1.0, 1.0], n_nodes = 28)
+            c64_col = pnas_vertical_soil_column(Float64; dz = [1.0, 1.0], n_nodes = 28)
+            dt_mo32 = Float32(31557600.0 / 12.0)
+            dt_mo64 = 31557600.0 / 12.0
+            lit_mo32 = fill(Float32(0.5 / 31557600.0), 12)
+            lit_mo64 = fill(0.5 / 31557600.0, 12)
+            make_cyc32(t0) = [
+                SoilEnvironment(;
+                    t_soil = t0 + Float32(5.0) * sin(Float32(2π * (k - 1) / 12)),
+                    theta_liq = 0.25f0, theta_sat = 0.45f0, theta_fc = 0.30f0,
+                    theta_wilt = 0.10f0, psi_mpa = -0.05f0,
+                ) for _ in 1:2, k in 1:12
+            ]
+            make_cyc64(t0) = [
+                SoilEnvironment(;
+                    t_soil = t0 + 5.0 * sin(2π * (k - 1) / 12),
+                    theta_liq = 0.25, theta_sat = 0.45, theta_fc = 0.30,
+                    theta_wilt = 0.10, psi_mpa = -0.05,
+                ) for _ in 1:2, k in 1:12
+            ]
+            d32_cold_split = periodic_steady_state_column(
+                c32_col, make_cyc32(ForwardDiff.Dual(263.15f0, 1.0f0)), lit_mo32, dt_mo32;
+                method = :split,
+            )
+            @test all(x -> ForwardDiff.value(x) > 0.0f0, d32_cold_split)
+            d32_cold_exact = periodic_steady_state_column(
+                c32_col, make_cyc32(ForwardDiff.Dual(263.15f0, 1.0f0)), lit_mo32, dt_mo32;
+                method = :exact,
+            )
+            @test all(x -> ForwardDiff.value(x) > 0.0f0, d32_cold_exact)
+            d32_warm = periodic_steady_state_column(
+                c32_col, make_cyc32(ForwardDiff.Dual(283.15f0, 1.0f0)), lit_mo32, dt_mo32;
+                method = :split,
+            )
+            d64_warm = periodic_steady_state_column(
+                c64_col, make_cyc64(ForwardDiff.Dual(283.15, 1.0)), lit_mo64, dt_mo64;
+                method = :split,
+            )
+            @test isapprox(Float64(ForwardDiff.value(d32_warm[28, 1])), ForwardDiff.value(d64_warm[28, 1]); rtol = 1.0e-4)
+            @test isapprox(Float64(ForwardDiff.partials(d32_warm[28, 1], 1)), ForwardDiff.partials(d64_warm[28, 1], 1); rtol = 1.0e-3)
+
+            # _check_layer_uniform_nonthermal!: identical TopLayerFreezeGateRouting accepted,
+            # frozen layer 1 with differing moisture rejected
+            rt_top = TopLayerFreezeGateRouting(273.15)
+            e_top = SoilEnvironment(;
+                t_soil = 285.0, t_top_soil = 270.0, theta_liq = 0.25, theta_sat = 0.45,
+                theta_fc = 0.30, theta_wilt = 0.10, psi_mpa = -0.05,
+            )
+            col_top_uni = VerticalSoilColumn(;
+                base = pnas_disordered_soil_model(Float64; n_nodes = 4, routing = rt_top),
+                dz = [0.5, 0.5], diffusivity = 1.0e-11, advection = 0.0, input_weights = [0.7, 0.3],
+            )
+            @test to_disordered_kinetics_column(col_top_uni, [e_top, e_top]) isa DisorderedKinetics.AbstractLayeredModel
+            col_frz_moist = VerticalSoilColumn(;
+                base = pnas_disordered_soil_model(
+                    Float64;
+                    n_nodes = 4,
+                    freezing_gate = FreezingRampGate(273.15, 278.15, 0.0),
+                    moisture = QuadraticWFPSMoisture(-1.1, 2.4, -0.29, 0.0, 1.0),
+                ),
+                dz = [0.5, 0.5], diffusivity = 1.0e-11, advection = 0.0, input_weights = [0.7, 0.3],
+            )
+            e_frz_dry = SoilEnvironment(;
+                t_soil = 260.0, theta_liq = 0.05, theta_sat = 0.45,
+                theta_fc = 0.30, theta_wilt = 0.10, psi_mpa = -0.5,
+            )
+            e_thaw_wet = SoilEnvironment(;
+                t_soil = 290.0, theta_liq = 0.40, theta_sat = 0.45,
+                theta_fc = 0.30, theta_wilt = 0.10, psi_mpa = -0.01,
+            )
+            @test_throws ArgumentError to_disordered_kinetics_column(col_frz_moist, [e_frz_dry, e_thaw_wet])
+            col_pp_frz = VerticalSoilColumn(;
+                base = CompartmentalCascade(
+                    [-1.0 0.0; 0.0 -1.0], [1.0e-7, 2.0e-8], [0.5, 0.5],
+                    [
+                        MultiplicativeModifier(PiecewiseSDGVMTempScalar(273.15), QuadraticWFPSMoisture(-1.1, 2.4, -0.29, 0.0, 1.0)),
+                        MultiplicativeModifier(PiecewiseSDGVMTempScalar(273.15), QuadraticWFPSMoisture(-1.1, 2.4, -0.29, 0.0, 1.0)),
+                    ],
+                ),
+                dz = [0.5, 0.5], diffusivity = 1.0e-11, advection = 0.0, input_weights = [0.7, 0.3],
+            )
+            @test_throws ArgumentError to_disordered_kinetics_column(col_pp_frz, [e_frz_dry, e_thaw_wet])
+
+            # pool_activation_energies Dual gate parameter & ParallelPools with label energies
+            e_gate = SoilEnvironment(;
+                t_soil = 275.65, theta_liq = 0.25, theta_sat = 0.45,
+                theta_fc = 0.30, theta_wilt = 0.10, psi_mpa = -0.05,
+            )
+            dea_dfv = ForwardDiff.derivative(
+                fv -> pool_activation_energies(
+                    DisorderedSoilModel(
+                        pnas_dk_model(; n_nodes = 4);
+                        temperature_gate = FreezingRampGate(273.15, 278.15, fv),
+                    ),
+                    e_gate;
+                    include_gate = true,
+                )[1],
+                0.036,
+            )
+            @test dea_dfv == 0.0
+            f_ea_tlow(tl) = pool_activation_energies(
+                DisorderedSoilModel(
+                    pnas_dk_model(; n_nodes = 4);
+                    temperature_gate = FreezingRampGate(tl, 278.15, 0.036),
+                ),
+                e_gate;
+                include_gate = true,
+            )[1]
+            dea_dtl = ForwardDiff.derivative(f_ea_tlow, 273.15)
+            dea_dtl_exact = 8.314462618e-3 * 275.65^2 / (275.65 - 273.15)^2
+            @test isapprox(dea_dtl, dea_dtl_exact; rtol = 1.0e-8) && dea_dtl > 0.0
+            dk_par = DisorderedKinetics.as_parallel(pnas_dk_model(; preset = :cru_global_fit), 283.15)
+            w_par = DisorderedSoilModel(dk_par; temperature_gate = pnas_freezing_gate(Float64))
+            ea_par_lbl = pool_activation_energies(w_par, e_gate; include_gate = false)
+            ea_par_eff = pool_activation_energies(w_par, e_gate; include_gate = true)
+            @test isapprox(ea_par_lbl[1], dk_par.energies[1]; rtol = 1.0e-14)
+            # True gate-only tangent (as_parallel attaches ConstantXi)
+            fg_p = temperature_scalar(pnas_freezing_gate(Float64), 275.65 + 1.0e-5)
+            fg_m = temperature_scalar(pnas_freezing_gate(Float64), 275.65 - 1.0e-5)
+            ea_gate_ref = 8.314462618e-3 * 275.65^2 * (log(fg_p) - log(fg_m)) / 2.0e-5
+            @test all(x -> isapprox(x, ea_gate_ref; rtol = 1.0e-8), ea_par_eff)
+
+            # Central continuous_fields & extension finiteness guards + clay_percent <= 100
+            dnan = ForwardDiff.Dual(1.0, NaN)
+            @test_throws ArgumentError TanhQ10TempScalar(2.0, 0.5, dnan, 10.0, 288.0, 272.0, 0.1)
+            @test_throws ArgumentError CappedExponentialTempScalar(NaN, 300.0, 1.0)
+            @test_throws ArgumentError GaussianTempScalar(NaN, 0.001, 273.15)
+            @test_throws ArgumentError LogMatricPotentialMoisture(ForwardDiff.Dual(-2.5, NaN), -0.002)
+            @test_throws ArgumentError CappedModifier(MultiplicativeModifier(ConstantTempScalar(1.0)), Inf)
+            @test_throws ArgumentError CappedModifier(MultiplicativeModifier(ConstantTempScalar(1.0)), dnan)
+            @test_throws ArgumentError DisorderedSoilModel(pnas_dk_model(; n_nodes = 4); seconds_per_year = Inf)
+            @test_throws ArgumentError pnas_disordered_soil_model(Float64; mu_ea = NaN, n_nodes = 4)
+            @test_throws ArgumentError rothc_4pool_cascade(
+                Float64; clay_percent = 120.0, dpm_rpm_ratio = 1.44,
+                base_rates_yr = [10.0, 0.3, 0.66, 0.02], seconds_per_year = 31557600.0,
+                modifier = MultiplicativeModifier(ConstantTempScalar(1.0)),
+            )
+
+            # ForwardDiff derivative at zero advection / zero advection_scale (no 2x double-counting)
+            base_u = CompartmentalCascade(
+                fill(-1.0, 1, 1), [1.0], [1.0], MultiplicativeModifier(ConstantTempScalar(1.0)),
+            )
+            col_adv0 = VerticalSoilColumn(;
+                base = base_u, dz = [0.2, 0.5], diffusivity = 0.0, advection = 1.0,
+                input_weights = [0.6, 0.4],
+            )
+            dV_unif = ForwardDiff.derivative(
+                sv -> (vertical_transport_matrix(col_adv0; advection_scale = sv) * [0.2, 0.5])[2],
+                0.0,
+            )
+            @test isapprox(dV_unif, 1.0; atol = 1.0e-14)
+            dV_nonunif = ForwardDiff.derivative(
+                sv -> (vertical_transport_matrix(col_adv0; advection_scale = sv) * [0.2, 1.5])[2],
+                0.0,
+            )
+            @test isapprox(dV_nonunif, 1.0; atol = 1.0e-14)
+            dV_vel0 = ForwardDiff.derivative(
+                v -> (vertical_transport_matrix(
+                    VerticalSoilColumn(;
+                        base = base_u, dz = [0.2, 0.5], diffusivity = 0.0, advection = v,
+                        input_weights = [0.6, 0.4],
+                    ),
+                ) * [0.2, 0.5])[2],
+                0.0,
+            )
+            @test isapprox(dV_vel0, 1.0; atol = 1.0e-14)
+            e_u = SoilEnvironment(;
+                t_soil = 290.0, theta_liq = 0.25, theta_sat = 0.45,
+                theta_fc = 0.30, theta_wilt = 0.10, psi_mpa = -0.05,
+            )
+            f_step_adv(sv) = step_soil_column(col_adv0, [0.2 0.5], [e_u, e_u], 0.0, 0.1; advection_scale = sv)[1][1, 2]
+            @test isapprox(ForwardDiff.derivative(f_step_adv, 0.0), ForwardDiff.derivative(f_step_adv, 1.0e-10); rtol = 1.0e-7)
+            f_ex_adv(sv) = exact_step_soil_column(col_adv0, [0.2 0.5], [e_u, e_u], 0.0, 0.1; advection_scale = sv)[1][1, 2]
+            @test isapprox(ForwardDiff.derivative(f_ex_adv, 0.0), ForwardDiff.derivative(f_ex_adv, 1.0e-10); rtol = 1.0e-7)
+            f_ss_adv(sv) = steady_state_column(col_adv0, [e_u, e_u], 1.0; advection_scale = sv)[1, 2]
+            @test isapprox(ForwardDiff.derivative(f_ss_adv, 0.0), ForwardDiff.derivative(f_ss_adv, 1.0e-10); rtol = 1.0e-7)
+            f_per_adv(sv) = periodic_steady_state_column(col_adv0, [e_u; e_u;;], [1.0], 0.5; advection_scales = [sv], method = :exact)[1, 2]
+            @test isapprox(ForwardDiff.derivative(f_per_adv, 0.0), ForwardDiff.derivative(f_per_adv, 1.0e-10); rtol = 1.0e-7)
+            f_diag_adv(s2) = column_profile_diagnostics(
+                col_adv0, [e_u e_u; e_u e_u], 1.0; advection_scales = [1.0, s2],
+            ).layer_stock[2]
+            @test isapprox(ForwardDiff.derivative(f_diag_adv, 0.0), ForwardDiff.derivative(f_diag_adv, 1.0e-10); rtol = 1.0e-7)
+
+            # DAMMSoilModel unconditional nonnegativity at large k_eff * dt
+            damm64 = DAMMSoilModel(;
+                v_ref = 1.0, activation_energy = 0.0, t_ref = 290.0, gas_constant = 8.314462618,
+                p_soluble = 1.0, d_liq = 1.0, km_substrate = 1.0, d_oa = 1.0,
+                o2_fraction = 0.21, km_o2 = 0.1, depth_efolding = 1.0,
+            )
+            for c0_test in (0.1, 0.3, 1.0, 1.6254, 5.0)
+                c_big64, rh_big64 = step_soil_carbon(damm64, c0_test, e_u, 0.0, 37000.0)
+                @test c_big64 >= 0.0
+                @test isapprox(c_big64 - c0_test, -rh_big64 * 37000.0; atol = 1.0e-14)
+                c_big64_2, _ = step_soil_carbon(damm64, c_big64, e_u, 0.0, 37000.0)
+                @test c_big64_2 >= 0.0
+            end
+            damm32 = DAMMSoilModel(;
+                v_ref = 1.0f0, activation_energy = 0.0f0, t_ref = 290.0f0, gas_constant = 8.314462f0,
+                p_soluble = 1.0f0, d_liq = 1.0f0, km_substrate = 1.0f0, d_oa = 1.0f0,
+                o2_fraction = 0.21f0, km_o2 = 0.1f0, depth_efolding = 1.0f0,
+            )
+            for c0_test32 in (0.1f0, 0.3f0, 1.0f0, 1.6254f0, 5.0f0)
+                c_big32, _ = step_soil_carbon(damm32, c0_test32, env32, 0.0f0, 37000.0f0)
+                @test c_big32 >= 0.0f0
+            end
+            r_eq = soil_respiration(damm64, 0.5, e_u)
+            c_eq, rh_eq = step_soil_carbon(damm64, 0.5, e_u, r_eq, 1000.0)
+            @test c_eq == 0.5
+            @test isapprox(rh_eq, r_eq; rtol = 1.0e-14)
         end
     end
 end

@@ -309,7 +309,7 @@ end
 
 @inline function moisture_scalar(m::CubicAvailableWFPSMoisture, env::SoilEnvironment)
     require_same_precision(moisture_scalar, m, env)
-    eps_p = oftype(env.theta_sat, 1e-6)
+    eps_p = oftype(env.theta_sat, 1) / oftype(env.theta_sat, 1000000)
     avail_sat = primal_max(env.theta_sat - env.theta_ice, eps_p)
     w = primal_clamp(env.theta_liq / avail_sat, zero(avail_sat), one(avail_sat))
     poly = m.c0 + w * (m.c1 + w * (m.c2 + w * m.c3))
@@ -342,7 +342,8 @@ end
     require_same_precision(moisture_scalar, m, env)
     sw = primal_max(env.theta_liq, zero(env.theta_liq))
     air = air_filled_porosity(env)
-    fw = m.w_min + m.w_amp * sw / (m.km_water_fc * env.theta_fc + sw)
+    denom_w = m.km_water_fc * env.theta_fc + sw
+    fw = primal_value(denom_w) > 0 ? (m.w_min + m.w_amp * sw / denom_w) : oftype(denom_w, m.w_min)
     fa = m.a_min + m.a_amp * air / (m.km_air + air)
     return primal_min(fw, fa)
 end
@@ -491,7 +492,14 @@ Evaluate the dimensionless oxygen decomposition modifier `law` for `env`.
 @inline function oxygen_scalar(o::PoreSpaceMonodOxygen, env::SoilEnvironment)
     require_same_precision(oxygen_scalar, o, env)
     air = air_filled_porosity(env)
-    primal_value(air) <= 0 && return zero(air)
+    air_p = primal_value(air)
+    if air_p <= 0
+        if iszero(air_p) && primal_value(o.porosity_exponent) == 1
+            supply_lin = o.d_oa * o.o2_air_fraction * air
+            return supply_lin / (o.km_o2 + supply_lin)
+        end
+        return zero(air + o.d_oa)
+    end
     supply = o.d_oa * o.o2_air_fraction * (air ^ o.porosity_exponent)
     return supply / (o.km_o2 + supply)
 end
@@ -559,6 +567,7 @@ struct CappedModifier{M<:AbstractRateModifier,FT<:Real} <: AbstractRateModifier
     function CappedModifier(base::M, cap::Real) where {M<:AbstractRateModifier}
         FT = scalar_type(CappedModifier, cap)
         require_same_precision(CappedModifier, base, FT(cap))
+        is_finite_scalar(cap) || throw(ArgumentError("CappedModifier cap must be finite"))
         primal_value(cap) > 0 || throw(ArgumentError("CappedModifier cap must be positive"))
         return new{M,FT}(base, FT(cap))
     end
@@ -582,3 +591,7 @@ end
     val = environmental_modifier(m.base, env)
     return primal_clamp(val, zero(val), m.cap)
 end
+
+@inline _modifier_routing(m::MultiplicativeModifier) = m.routing
+@inline _modifier_routing(m::CappedModifier) = _modifier_routing(m.base)
+@inline _modifier_routing(::AbstractRateModifier) = SoilTempRouting()

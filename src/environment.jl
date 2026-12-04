@@ -34,8 +34,22 @@ struct SoilEnvironment{FT<:Real} <: AbstractSoilScalar
     t_top_soil::FT
     function SoilEnvironment{FT}(fields::Vararg{Any,11}) where {FT<:Real}
         e = new{FT}(continuous_fields(FT, SoilEnvironment{FT}, fields)...)
+        is_finite_scalar(e.t_soil) && is_finite_scalar(e.t_air) &&
+            is_finite_scalar(e.theta_liq) && is_finite_scalar(e.theta_ice) &&
+            is_finite_scalar(e.theta_sat) && is_finite_scalar(e.theta_fc) &&
+            is_finite_scalar(e.theta_wilt) && is_finite_scalar(e.psi_mpa) &&
+            is_finite_scalar(e.precip_rate) && is_finite_scalar(e.o2_scalar) &&
+            is_finite_scalar(e.t_top_soil) ||
+            throw(ArgumentError("all SoilEnvironment fields must be finite"))
+        primal_value(e.t_soil) > 0 && primal_value(e.t_air) > 0 &&
+            primal_value(e.t_top_soil) > 0 ||
+            throw(ArgumentError("temperatures t_soil, t_air, and t_top_soil must be positive [K]"))
         primal_value(e.theta_sat) > 0 ||
             throw(ArgumentError("theta_sat must be positive"))
+        0 <= primal_value(e.theta_wilt) <= primal_value(e.theta_fc) <= primal_value(e.theta_sat) ||
+            throw(ArgumentError("moisture thresholds must satisfy 0 <= theta_wilt <= theta_fc <= theta_sat"))
+        primal_value(e.theta_liq) >= 0 && primal_value(e.theta_ice) >= 0 ||
+            throw(ArgumentError("theta_liq and theta_ice must be nonnegative"))
         return e
     end
 end
@@ -140,3 +154,63 @@ Extract the effective decomposition temperature [K] from `env` according to `rou
     require_same_precision(routed_temperature, r, env)
     return env.t_soil + zero(r.t_gate)
 end
+
+@inline function _env_at_temperature(env::SoilEnvironment, ::SoilTempRouting, T_val)
+    z = zero(T_val)
+    return SoilEnvironment(
+        T_val + zero(env.t_soil), env.t_air + z, env.theta_liq + z, env.theta_ice + z,
+        env.theta_sat + z, env.theta_fc + z, env.theta_wilt + z, env.psi_mpa + z,
+        env.precip_rate + z, env.o2_scalar + z, env.t_top_soil + z,
+    )
+end
+
+@inline function _env_at_temperature(env::SoilEnvironment, ::AirTempRouting, T_val)
+    z = zero(T_val)
+    return SoilEnvironment(
+        env.t_soil + z, T_val + zero(env.t_air), env.theta_liq + z, env.theta_ice + z,
+        env.theta_sat + z, env.theta_fc + z, env.theta_wilt + z, env.psi_mpa + z,
+        env.precip_rate + z, env.o2_scalar + z, env.t_top_soil + z,
+    )
+end
+
+@inline function _env_at_temperature(env::SoilEnvironment, ::TopLayerFreezeGateRouting, T_val)
+    z = zero(T_val)
+    return SoilEnvironment(
+        T_val + zero(env.t_soil), env.t_air + z, env.theta_liq + z, env.theta_ice + z,
+        env.theta_sat + z, env.theta_fc + z, env.theta_wilt + z, env.psi_mpa + z,
+        env.precip_rate + z, env.o2_scalar + z, T_val + zero(env.t_top_soil),
+    )
+end
+
+@inline _env_at_temperature(env::SoilEnvironment, ::AbstractTemperatureRouting, T_val) =
+    _env_at_temperature(env, SoilTempRouting(), T_val)
+
+@inline function _perturb_routed_env(env::SoilEnvironment, ::SoilTempRouting, dh)
+    z = zero(dh)
+    return SoilEnvironment(
+        env.t_soil + dh, env.t_air + z, env.theta_liq + z, env.theta_ice + z,
+        env.theta_sat + z, env.theta_fc + z, env.theta_wilt + z, env.psi_mpa + z,
+        env.precip_rate + z, env.o2_scalar + z, env.t_top_soil + z,
+    )
+end
+
+@inline function _perturb_routed_env(env::SoilEnvironment, ::AirTempRouting, dh)
+    z = zero(dh)
+    return SoilEnvironment(
+        env.t_soil + z, env.t_air + dh, env.theta_liq + z, env.theta_ice + z,
+        env.theta_sat + z, env.theta_fc + z, env.theta_wilt + z, env.psi_mpa + z,
+        env.precip_rate + z, env.o2_scalar + z, env.t_top_soil + z,
+    )
+end
+
+@inline function _perturb_routed_env(env::SoilEnvironment, ::TopLayerFreezeGateRouting, dh)
+    z = zero(dh)
+    return SoilEnvironment(
+        env.t_soil + dh, env.t_air + z, env.theta_liq + z, env.theta_ice + z,
+        env.theta_sat + z, env.theta_fc + z, env.theta_wilt + z, env.psi_mpa + z,
+        env.precip_rate + z, env.o2_scalar + z, env.t_top_soil + dh,
+    )
+end
+
+@inline _perturb_routed_env(env::SoilEnvironment, ::AbstractTemperatureRouting, dh) =
+    _perturb_routed_env(env, SoilTempRouting(), dh)
