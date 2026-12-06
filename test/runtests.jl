@@ -2190,5 +2190,31 @@ DisorderedKinetics.labels(::_TestCustomModel) = ["fast", "slow"]
         @test sum(c0_ctsm6[:, deep_mask]) / sum(c0_ctsm6) < 0.55 * (sum(c0_clm[:, deep_mask]) / sum(c0_clm))
         sn_flx_ctor = SoilNitrogenFluxes(1e-9, 1e-10, 2e-9, 1e-9, 1e-9, 8e-10, 1e-10, 0.0, 5e-11, 2e-10)
         @test sn_flx_ctor.net_mineralization_s == 1e-9
+
+        # Exported helper coverage: pore-space scalars, temperature routing, diagonal detection, layer_respirations, N sums
+        @test isfile(default_soil_params_path())
+        env_pore = SoilEnvironment(;
+            t_soil = 290.15, t_air = 295.15, theta_liq = 0.20, theta_ice = 0.10,
+            theta_sat = 0.50, theta_fc = 0.32, theta_wilt = 0.08, psi_mpa = -0.05, t_top_soil = 270.15,
+        )
+        @test isapprox(air_filled_porosity(env_pore), 0.20; atol = 1.0e-15)
+        @test isapprox(water_filled_pore_space(env_pore; include_ice = false), 0.40; atol = 1.0e-15)
+        @test isapprox(water_filled_pore_space(env_pore; include_ice = true), 0.60; atol = 1.0e-15)
+        @test routed_temperature(SoilTempRouting(), env_pore) == 290.15
+        @test routed_temperature(AirTempRouting(), env_pore) == 295.15
+        @test routed_temperature(TopLayerFreezeGateRouting(273.15), env_pore) == 290.15
+        @test is_diagonal_pool_model(col_dk_bor.base)
+        @test !is_diagonal_pool_model(clm_base)
+        @test nlayers(col_ctsm6) == length(dz_b)
+        lr_ctsm6 = layer_respirations(col_ctsm6, c0_ctsm6, le_cold)
+        @test length(lr_ctsm6) == nlayers(col_ctsm6)
+        @test isapprox(sum(lr_ctsm6), lit_bor; rtol = 1.0e-12)
+        n_state_bor = init_soil_nitrogen_state(col_dk_bor, c0_dk, np_closed; initial_n_min_total = 0.003)
+        @test isapprox(total_mineral_nitrogen(n_state_bor), 0.003; rtol = 1.0e-14)
+        @test isapprox(
+            total_organic_nitrogen(n_state_bor) + total_mineral_nitrogen(n_state_bor),
+            total_soil_nitrogen(n_state_bor);
+            rtol = 1.0e-14,
+        )
     end
 end
