@@ -2167,5 +2167,28 @@ DisorderedKinetics.labels(::_TestCustomModel) = ["fast", "slow"]
         H_ad = ForwardDiff.hessian(ad_fn, [2.0, 0.30])
         @test all(isfinite, g_ad) && g_ad[1] > 0.0 && g_ad[2] > 0.0
         @test all(isfinite, H_ad)
+
+        # pnas_dk_model rejects Dual / non-Float64 parameters instead of silently stripping tangents
+        @test_throws ArgumentError pnas_dk_model(; mu_ea = ForwardDiff.Dual(55.0, 1.0))
+        @test_throws ArgumentError pnas_dk_model(; sigma_ea = ForwardDiff.Dual(5.0, 1.0))
+        @test_throws ArgumentError pnas_dk_model(; tau_ref = ForwardDiff.Dual(11.0, 1.0))
+        @test_throws ArgumentError pnas_dk_model(; t_ref = ForwardDiff.Dual(283.15, 1.0))
+        @test_throws ArgumentError pnas_dk_model(; mu_ea = 55.0f0)
+
+        # CTSM6 decomp_depth_efolding = 10.0 m vs CLM4.5 Koven z_tau = 0.5 m reference params & column check
+        @test ref_p["vertical"]["ctsm6_default"]["decomp_depth_efolding_m"] == 10.0
+        @test ref_p["vertical"]["clm45_koven"]["decomp_depth_efolding_m"] == 0.5
+        col_ctsm6 = VerticalSoilColumn(;
+            base = clm_base, dz = dz_b, diffusivity = 1.0e-4 / sec_yr,
+            input_weights = surface_and_root_input_weights(dz_b), depth_efolding = 10.0,
+        )
+        c0_ctsm6 = steady_state_column(col_ctsm6, le_cold, lit_bor)
+        @test sum(c0_ctsm6) < 0.50 * sum(c0_clm)
+        z_mid_b = col_ctsm6.zc
+        deep_mask = z_mid_b .> 0.50
+        @test sum(c0_ctsm6[:, deep_mask]) < 0.25 * sum(c0_clm[:, deep_mask])
+        @test sum(c0_ctsm6[:, deep_mask]) / sum(c0_ctsm6) < 0.55 * (sum(c0_clm[:, deep_mask]) / sum(c0_clm))
+        sn_flx_ctor = SoilNitrogenFluxes(1e-9, 1e-10, 2e-9, 1e-9, 1e-9, 8e-10, 1e-10, 0.0, 5e-11, 2e-10)
+        @test sn_flx_ctor.net_mineralization_s == 1e-9
     end
 end

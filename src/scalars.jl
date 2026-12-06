@@ -295,33 +295,206 @@ end
     return false
 end
 
-const _PHI2_COEFFS_F32 = (
-    1.0f0 / 2.0f0,
-    -1.0f0 / 6.0f0,
-    1.0f0 / 24.0f0,
-    -1.0f0 / 120.0f0,
-    1.0f0 / 720.0f0,
-    -1.0f0 / 5040.0f0,
-    1.0f0 / 40320.0f0,
-    -1.0f0 / 362880.0f0,
+@inline _srat(::Type{P}, r::Rational{<:Integer}) where {P<:Real} =
+    primal_float_type(P)(numerator(r)) / primal_float_type(P)(denominator(r))
+
+function _toml_dec_rat(x::Real)
+    s = lowercase(string(Float64(x)))
+    parts_e = split(s, 'e')
+    mant = parts_e[1]
+    exp10 = length(parts_e) == 2 ? parse(Int, parts_e[2]) : 0
+    parts_d = split(mant, '.')
+    ip = parts_d[1]
+    fp = length(parts_d) == 2 ? parts_d[2] : ""
+    num = parse(Int128, ip * fp)
+    k = length(fp) - exp10
+    if k >= 0
+        return num // (Int128(10) ^ k)
+    end
+    return (num * (Int128(10) ^ (-k))) // Int128(1)
+end
+
+const _SOIL_DEFAULTS = let raw = TOML.parsefile(
+        joinpath(dirname(@__DIR__), "params", "trendy_v15_soil_reference.toml"),
+    )
+    cst = raw["constants"]
+    num = raw["numerical"]
+    sdg = raw["temperature"]["sdgvm_eot"]
+    pfg = raw["temperature"]["pnas_freezing_gate"]
+    cen_w = raw["moisture"]["century_wfps"]
+    dbell = raw["moisture"]["climaland_diffusive_bell"]
+    cen_c = raw["cascades"]["century_3pool_source"]
+    rot_c = raw["cascades"]["rothc_4pool"]
+    dk_can = raw["disordered_kinetics"]["pnas_2026"]
+    dk_ill = raw["disordered_kinetics"]["pnas_2026_illustration"]
+    dk_cru = raw["disordered_kinetics"]["pnas_2026_cru_global_fit"]
+    dk_blo = raw["disordered_kinetics"]["pnas_2026_blodgett_cru_fit"]
+    dk_xi = raw["disordered_kinetics"]["xi_curves"]
+    ndef = raw["nitrogen"]["defaults"]
+    nenv = raw["nitrogen"]["env_scalars"]
+    nnum = raw["nitrogen"]["numerical"]
+    (
+        seconds_per_year = _toml_dec_rat(cst["seconds_per_year"]),
+        seconds_per_year_f64 = Float64(cst["seconds_per_year"]),
+        gas_constant_kj = _toml_dec_rat(cst["gas_constant_kj"]),
+        freezing_point = _toml_dec_rat(cst["freezing_point"]),
+        freezing_point_f64 = Float64(cst["freezing_point"]),
+        permil_scale = _toml_dec_rat(cst["permil_scale"]),
+        cm2_to_m2 = _toml_dec_rat(cst["cm2_to_m2"]),
+        mm_to_m = _toml_dec_rat(cst["mm_to_m"]),
+        q10_decade_k = _toml_dec_rat(cst["q10_decade_k"]),
+        phi1_taylor_cutoff = _toml_dec_rat(num["phi1_taylor_cutoff"]),
+        expm_norm_half = _toml_dec_rat(num["expm_norm_half"]),
+        fd_temp_step_f32 = Float32(num["fd_temp_step_f32"]),
+        fd_temp_step_f64 = Float64(num["fd_temp_step_f64"]),
+        uniform_rel_tol_f32 = Float32(num["uniform_rel_tol_f32"]),
+        uniform_rel_tol_f64 = Float64(num["uniform_rel_tol_f64"]),
+        uniform_floor_f32 = Float32(num["uniform_floor_f32"]),
+        uniform_floor_f64 = Float64(num["uniform_floor_f64"]),
+        probe_temps_k = Tuple(_toml_dec_rat(v) for v in num["probe_temps_k"]),
+        sdgvm = (
+            t_freeze_f64 = Float64(sdg["t_freeze"]),
+            tc_max = _toml_dec_rat(sdg["tc_max"]),
+            knot_1 = _toml_dec_rat(sdg["knot_1"]),
+            knot_2 = _toml_dec_rat(sdg["knot_2"]),
+            knot_3 = _toml_dec_rat(sdg["knot_3"]),
+            knot_4 = _toml_dec_rat(sdg["knot_4"]),
+            c0_seg1 = _toml_dec_rat(sdg["c0_seg1"]),
+            slope_seg1 = _toml_dec_rat(sdg["slope_seg1"]),
+            c0_seg2 = _toml_dec_rat(sdg["c0_seg2"]),
+            slope_seg2 = _toml_dec_rat(sdg["slope_seg2"]),
+            c0_seg3 = _toml_dec_rat(sdg["c0_seg3"]),
+            slope_seg3 = _toml_dec_rat(sdg["slope_seg3"]),
+            c0_seg4 = _toml_dec_rat(sdg["c0_seg4"]),
+            slope_seg4 = _toml_dec_rat(sdg["slope_seg4"]),
+            c0_seg5 = _toml_dec_rat(sdg["c0_seg5"]),
+            slope_seg5 = Int128(round(Int, sdg["slope_seg5_num"])) // Int128(round(Int, sdg["slope_seg5_den"])),
+        ),
+        pnas_gate = (
+            t_freeze = _toml_dec_rat(pfg["t_freeze"]),
+            t_full = _toml_dec_rat(pfg["t_full"]),
+            floor_log = _toml_dec_rat(pfg["floor_log"]),
+        ),
+        century_wfps = (
+            w_opt_pct_f64 = Float64(cen_w["w_opt_pct"]),
+            gauss_denom_f64 = Float64(cen_w["gauss_denom"]),
+            quad_a2_f64 = Float64(cen_w["quad_a2"]),
+            quad_a1_f64 = Float64(cen_w["quad_a1"]),
+            quad_a0_f64 = Float64(cen_w["quad_a0"]),
+        ),
+        diffusive_bell = (
+            theta_half_f64 = Float64(dbell["theta_half"]),
+            d_oa = _toml_dec_rat(dbell["d_oa"]),
+            o2_air_fraction = _toml_dec_rat(dbell["o2_air_fraction"]),
+            porosity_exponent = Int128(4) // Int128(3),
+            km_o2 = _toml_dec_rat(dbell["km_o2"]),
+        ),
+        century_cascade = (
+            eftext_c0 = _toml_dec_rat(cen_c["eftext_c0"]),
+            eftext_sand = _toml_dec_rat(cen_c["eftext_sand"]),
+            p1co2_c0 = _toml_dec_rat(cen_c["p1co2_c0"]),
+            p1co2_sand = _toml_dec_rat(cen_c["p1co2_sand"]),
+            fps1s3_c0 = _toml_dec_rat(cen_c["fps1s3_c0"]),
+            fps1s3_clay = _toml_dec_rat(cen_c["fps1s3_clay"]),
+            fps2s3_c0 = _toml_dec_rat(cen_c["fps2s3_c0"]),
+            fps2s3_clay = _toml_dec_rat(cen_c["fps2s3_clay"]),
+            fps2s1_resp = _toml_dec_rat(cen_c["fps2s1_resp"]),
+            fps3s1 = _toml_dec_rat(cen_c["fps3s1"]),
+        ),
+        rothc_cascade = (
+            x_mult = _toml_dec_rat(rot_c["x_mult"]),
+            x_c0 = _toml_dec_rat(rot_c["x_c0"]),
+            x_amp = _toml_dec_rat(rot_c["x_amp"]),
+            x_clay_exp = _toml_dec_rat(rot_c["x_clay_exp"]),
+            f_bio_share = _toml_dec_rat(rot_c["f_bio_share"]),
+            f_hum_share = _toml_dec_rat(rot_c["f_hum_share"]),
+        ),
+        pnas = (
+            default_top_dz = _toml_dec_rat(dk_can["default_top_dz_m"]),
+            default_bot_dz = _toml_dec_rat(dk_can["default_bot_dz_m"]),
+            canonical = (
+                mu_ea = _toml_dec_rat(dk_can["mu_ea_kj_mol"]),
+                sigma_ea = _toml_dec_rat(dk_can["sigma_ea_kj_mol"]),
+                tau_ref = _toml_dec_rat(dk_can["tau_ref_yr"]),
+                t_ref = _toml_dec_rat(dk_can["t_ref_k"]),
+                d_cm2_yr = _toml_dec_rat(dk_can["d_cm2_yr"]),
+                v_mm_yr = _toml_dec_rat(dk_can["v_ref_mm_yr"]),
+                root_fraction = _toml_dec_rat(dk_can["root_fraction"]),
+                root_efolding = _toml_dec_rat(dk_can["root_efolding_m"]),
+            ),
+            illustration = (
+                mu_ea = _toml_dec_rat(dk_ill["mu_ea_kj_mol"]),
+                sigma_ea = _toml_dec_rat(dk_ill["sigma_ea_kj_mol"]),
+                tau_ref = _toml_dec_rat(dk_ill["tau_ref_yr"]),
+                t_ref = _toml_dec_rat(dk_ill["t_ref_k"]),
+                d_cm2_yr = _toml_dec_rat(dk_can["d_cm2_yr"]),
+                v_mm_yr = _toml_dec_rat(dk_can["v_ref_mm_yr"]),
+                root_fraction = _toml_dec_rat(dk_can["root_fraction"]),
+                root_efolding = _toml_dec_rat(dk_can["root_efolding_m"]),
+            ),
+            cru_global_fit = (
+                mu_ea = _toml_dec_rat(dk_cru["mu_ea_kj_mol"]),
+                sigma_ea = _toml_dec_rat(dk_cru["sigma_ea_kj_mol"]),
+                tau_ref = _toml_dec_rat(dk_cru["tau_ref_yr"]),
+                t_ref = _toml_dec_rat(dk_cru["t_ref_k"]),
+                d_cm2_yr = _toml_dec_rat(dk_cru["d_cm2_yr"]),
+                v_mm_yr = _toml_dec_rat(dk_cru["v_ref_mm_yr"]),
+                root_fraction = _toml_dec_rat(dk_cru["root_fraction"]),
+                root_efolding = _toml_dec_rat(dk_cru["root_efolding_m"]),
+            ),
+            blodgett_cru_fit = (
+                mu_ea = _toml_dec_rat(dk_blo["mu_ea_kj_mol"]),
+                sigma_ea = _toml_dec_rat(dk_blo["sigma_ea_kj_mol"]),
+                tau_ref = _toml_dec_rat(dk_blo["tau_ref_yr"]),
+                t_ref = _toml_dec_rat(dk_blo["t_ref_k"]),
+                d_cm2_yr = _toml_dec_rat(dk_blo["d_cm2_yr"]),
+                v_mm_yr = _toml_dec_rat(dk_blo["v_mm_yr"]),
+                root_fraction = _toml_dec_rat(dk_blo["root_fraction"]),
+                root_efolding = _toml_dec_rat(dk_blo["root_efolding_m"]),
+            ),
+            xi = (
+                catanf_c1 = _toml_dec_rat(dk_xi["catanf_c1"]),
+                catanf_c2 = _toml_dec_rat(dk_xi["catanf_c2"]),
+                catanf_c3 = _toml_dec_rat(dk_xi["catanf_c3"]),
+                catanf_c4 = _toml_dec_rat(dk_xi["catanf_c4"]),
+                catanf_floor_scale = _toml_dec_rat(dk_xi["catanf_floor_scale"]),
+                catanf_floor_tc = _toml_dec_rat(dk_xi["catanf_floor_tc"]),
+                rothc_min_tc = _toml_dec_rat(dk_xi["rothc_min_tc"]),
+                rothc_num = _toml_dec_rat(dk_xi["rothc_num"]),
+                rothc_exp_num = _toml_dec_rat(dk_xi["rothc_exp_num"]),
+                rothc_tc_shift = _toml_dec_rat(dk_xi["rothc_tc_shift"]),
+            ),
+        ),
+        nitrogen = (
+            cn_litter_default = _toml_dec_rat(ndef["cn_litter_default"]),
+            immob_km_kg_m2 = _toml_dec_rat(ndef["immob_km_kg_m2"]),
+            plant_uptake_km_kg_m2 = _toml_dec_rat(ndef["plant_uptake_km_kg_m2"]),
+            root_uptake_efolding_m = _toml_dec_rat(ndef["root_uptake_efolding_m"]),
+            humification_tau_s = _toml_dec_rat(ndef["humification_tau_s"]),
+            deep_threshold_m = _toml_dec_rat(ndef["deep_threshold_m"]),
+            ext_n_top_share = _toml_dec_rat(ndef["ext_n_top_share"]),
+            t_ref_k = _toml_dec_rat(nenv["t_ref_k"]),
+            freeze_ramp_width_k = _toml_dec_rat(nenv["freeze_ramp_width_k"]),
+            uptake_q10 = _toml_dec_rat(nenv["uptake_q10"]),
+            min_theta_sat = _toml_dec_rat(nenv["min_theta_sat"]),
+            liq_uptake_half_sq = _toml_dec_rat(nenv["liq_uptake_half_sq"]),
+            c_reg_f32 = Float32(nnum["c_reg_f32"]),
+            c_reg_f64 = Float64(nnum["c_reg_f64"]),
+            demand_reg_f32 = Float32(nnum["demand_reg_f32"]),
+            demand_reg_f64 = Float64(nnum["demand_reg_f64"]),
+            citardauq_rate_mult = _toml_dec_rat(nnum["citardauq_rate_mult"]),
+            extra_min_km_mult = _toml_dec_rat(nnum["extra_min_km_mult"]),
+            internal_ret_smooth = _toml_dec_rat(nnum["internal_ret_smooth"]),
+        ),
+    )
+end
+
+const _PHI2_COEFFS_F32 = Tuple(
+    Float32((isodd(m) ? 1 : -1) // factorial(Int128(m + 1))) for m in 1:8
 )
 
-const _PHI2_COEFFS_F64 = (
-    1.0 / 2.0,
-    -1.0 / 6.0,
-    1.0 / 24.0,
-    -1.0 / 120.0,
-    1.0 / 720.0,
-    -1.0 / 5040.0,
-    1.0 / 40320.0,
-    -1.0 / 362880.0,
-    1.0 / 3628800.0,
-    -1.0 / 39916800.0,
-    1.0 / 479001600.0,
-    -1.0 / 6227020800.0,
-    1.0 / 87178291200.0,
-    -1.0 / 1307674368000.0,
-    1.0 / 20922789888000.0,
+const _PHI2_COEFFS_F64 = Tuple(
+    Float64((isodd(m) ? 1 : -1) // factorial(Int128(m + 1))) for m in 1:15
 )
 
 @inline function _phi1_and_complement(k::Real, dt::Real)
@@ -329,7 +502,7 @@ const _PHI2_COEFFS_F64 = (
     T = typeof(x)
     P = primal_float_type(T)
     xp = abs(primal_value(x))
-    if xp <= P(1) / P(4)
+    if xp <= _srat(P, _SOIL_DEFAULTS.phi1_taylor_cutoff)
         om = if P === Float32
             x * evalpoly(x, _PHI2_COEFFS_F32)
         elseif P === Float64
@@ -463,7 +636,7 @@ function _scaling_squaring_steps(B::AbstractMatrix{T}, dt::T) where {T<:Real}
             throw(DomainError(dt, "matrix exponential scaling norm overflows floating-point range"))
         cs > norm1 && (norm1 = cs)
     end
-    s = if norm1 <= P(1) / P(2)
+    s = if norm1 <= _srat(P, _SOIL_DEFAULTS.expm_norm_half)
         0
     else
         lv = log2(norm1)
@@ -580,7 +753,7 @@ function _expm_step_state(
         t_curr = t_curr + t_curr
     end
     c_next = Vector{T}(undef, n)
-    half_p = P(1) / P(2)
+    half_p = _srat(P, _SOIL_DEFAULTS.expm_norm_half)
     @inbounds for i in 1:n
         off_i = zero(T)
         for j_col in 1:n

@@ -316,7 +316,8 @@ struct PiecewiseSDGVMTempScalar{FT<:Real} <: AbstractTemperatureScalar
 end
 PiecewiseSDGVMTempScalar(t_freeze::Real) =
     PiecewiseSDGVMTempScalar{scalar_type(PiecewiseSDGVMTempScalar, t_freeze)}(t_freeze)
-PiecewiseSDGVMTempScalar(; t_freeze::Real = 273.15) = PiecewiseSDGVMTempScalar(t_freeze)
+PiecewiseSDGVMTempScalar(; t_freeze::Real = _SOIL_DEFAULTS.sdgvm.t_freeze_f64) =
+    PiecewiseSDGVMTempScalar(t_freeze)
 
 """
     FreezingRampGate(; t_freeze=273.15, t_full=t_freeze+5, floor_value=exp(-3.3))
@@ -349,9 +350,9 @@ end
 FreezingRampGate(fields::Vararg{Real,3}) =
     FreezingRampGate{scalar_type(FreezingRampGate, fields...)}(fields...)
 function FreezingRampGate(;
-    t_freeze::Real = 273.15,
-    t_full::Real = t_freeze + oftype(t_freeze, 5),
-    floor_value::Real = exp(oftype(t_freeze, -33) / oftype(t_freeze, 10)),
+    t_freeze::Real = _SOIL_DEFAULTS.freezing_point_f64,
+    t_full::Real = t_freeze + oftype(t_freeze, _srat(typeof(t_freeze), _SOIL_DEFAULTS.pnas_gate.t_full - _SOIL_DEFAULTS.pnas_gate.t_freeze)),
+    floor_value::Real = exp(oftype(t_freeze, _srat(typeof(t_freeze), _SOIL_DEFAULTS.pnas_gate.floor_log))),
 )
     return FreezingRampGate(t_freeze, t_full, floor_value)
 end
@@ -366,10 +367,11 @@ Construct the Jacobs, Geyman, & Frankenberg (2026 PNAS, Eq. 14) decomposition fr
 function pnas_freezing_gate(::Type{FT} = Float64) where {FT<:Real}
     is_continuous_scalar(FT) || throw(MethodError(pnas_freezing_gate, (FT,)))
     P = primal_float_type(FT)
+    pg = _SOIL_DEFAULTS.pnas_gate
     return FreezingRampGate(
-        FT(P(27315) / P(100)),
-        FT(P(27815) / P(100)),
-        FT(exp(P(-33) / P(10))),
+        FT(_srat(P, pg.t_freeze)),
+        FT(_srat(P, pg.t_full)),
+        FT(exp(_srat(P, pg.floor_log))),
     )
 end
 
@@ -513,19 +515,20 @@ end
     T = typeof(tc)
     P = primal_float_type(T)
     primal_value(temperature) > 0 || return T(NaN)
+    sd = _SOIL_DEFAULTS.sdgvm
     tc_val = primal_value(tc)
-    if tc_val < 0 || tc_val >= 47
+    if tc_val < zero(P) || tc_val >= _srat(P, sd.tc_max)
         return zero(T)
-    elseif tc_val < 10
-        return T(P(3) / P(100) + (P(13) / P(1000)) * tc)
-    elseif tc_val < 20
-        return T(P(16) / P(100) + (P(34) / P(1000)) * (tc - P(10)))
-    elseif tc_val < 30
-        return T(P(50) / P(100) + (P(38) / P(1000)) * (tc - P(20)))
-    elseif tc_val < 40
-        return T(P(88) / P(100) + (P(8) / P(1000)) * (tc - P(30)))
+    elseif tc_val < _srat(P, sd.knot_1)
+        return T(_srat(P, sd.c0_seg1) + _srat(P, sd.slope_seg1) * tc)
+    elseif tc_val < _srat(P, sd.knot_2)
+        return T(_srat(P, sd.c0_seg2) + _srat(P, sd.slope_seg2) * (tc - _srat(P, sd.knot_1)))
+    elseif tc_val < _srat(P, sd.knot_3)
+        return T(_srat(P, sd.c0_seg3) + _srat(P, sd.slope_seg3) * (tc - _srat(P, sd.knot_2)))
+    elseif tc_val < _srat(P, sd.knot_4)
+        return T(_srat(P, sd.c0_seg4) + _srat(P, sd.slope_seg4) * (tc - _srat(P, sd.knot_3)))
     else
-        return T(P(96) / P(100) - (P(10) / P(700)) * (tc - P(40)))
+        return T(_srat(P, sd.c0_seg5) - _srat(P, sd.slope_seg5) * (tc - _srat(P, sd.knot_4)))
     end
 end
 

@@ -120,9 +120,11 @@ illustrative `σ_Ea = 5 kJ mol⁻¹` with global-fit `τ_ref = 11.76618344195889
 `:illustration` (`μ_Ea = 55`, `σ_Ea = 5 kJ mol⁻¹`, `τ_ref = 10 yr`),
 `:cru_global_fit` (`σ_Ea = 5.253650685926317 kJ mol⁻¹`, `τ_ref = 11.766183441958892 yr`),
 and `:blodgett_cru_fit` (`σ_Ea = 5.283381381643809 kJ mol⁻¹`,
-`τ_ref = 11.102237529245388 yr`). Use `:cru_global_fit` or `:blodgett_cru_fit` for
-calibrated manuscript fits. Explicit keyword values override the selected preset.
-Requires loading `DisorderedKinetics`.
+`τ_ref = 11.102237529245388 yr`, in-sample site fit to Blodgett Forest profiles).
+Because `DisorderedKinetics.DKModel` stores `Float64`-only fields, `pnas_dk_model` requires
+`Float64` scalar parameters and throws `ArgumentError` on dual numbers or non-`Float64`
+scalars; use [`pnas_disordered_soil_model`](@ref) for automatic differentiation and generic
+floating-point precision. Requires loading `DisorderedKinetics`.
 """
 function pnas_dk_model end
 

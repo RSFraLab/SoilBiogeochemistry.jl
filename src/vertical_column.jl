@@ -1501,7 +1501,7 @@ function column_profile_diagnostics(
         has_respiration[l] ? resp_rad_unit_layer[l] / resp_unit_layer[l] : nan_t
         for l in 1:nl
     ]
-    thousand = T(P(1000))
+    thousand = T(_srat(P, _SOIL_DEFAULTS.permil_scale))
     bulk_delta14c = T[has_stock[l] ? thousand * (bulk_f14c[l] - one(T)) : nan_t for l in 1:nl]
     respired_delta14c = T[has_respiration[l] ? thousand * (respired_f14c[l] - one(T)) : nan_t for l in 1:nl]
 

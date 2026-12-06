@@ -1,5 +1,4 @@
-# Manifests are resolved per machine and Julia version.
-/Manifest.toml
+# Track top-level Manifest.toml for reproducible builds; ignore scratch test/docs manifests.
 /test/Manifest.toml
 /docs/Manifest.toml
 /docs/build/

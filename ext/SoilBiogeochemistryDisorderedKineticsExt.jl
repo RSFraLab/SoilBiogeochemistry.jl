@@ -13,10 +13,109 @@ using SoilBiogeochemistry: SoilBiogeochemistry, AbstractMoistureScalar, Abstract
     ConstantTempScalar, MultiplicativeModifier, NoMoistureScalar, NoOxygenScalar,
     SoilEnvironment, SoilTempRouting, TopLayerFreezeGateRouting, decay_fraction,
     environmental_modifier, expm_affine_operators, expm_affine_step, is_exact_zero_scalar,
-    is_finite_scalar, moisture_scalar, oxygen_scalar, phi1_decay, pnas_freezing_gate,
-    primal_float_type,
+    is_finite_scalar, load_soil_reference_params, moisture_scalar, oxygen_scalar, phi1_decay,
+    pnas_freezing_gate, primal_float_type,
     primal_value, require_same_precision, routed_temperature,
     surface_and_root_input_weights, temperature_scalar
+
+@inline _srat(::Type{P}, r::Rational{<:Integer}) where {P<:Real} =
+    primal_float_type(P)(numerator(r)) / primal_float_type(P)(denominator(r))
+
+function _ext_dec_rat(x::Real)
+    s = lowercase(string(Float64(x)))
+    parts_e = split(s, 'e')
+    mant = parts_e[1]
+    exp10 = length(parts_e) == 2 ? parse(Int, parts_e[2]) : 0
+    parts_d = split(mant, '.')
+    ip = parts_d[1]
+    fp = length(parts_d) == 2 ? parts_d[2] : ""
+    num = parse(Int128, ip * fp)
+    k = length(fp) - exp10
+    return k >= 0 ? (num // (Int128(10) ^ k)) : ((num * (Int128(10) ^ (-k))) // Int128(1))
+end
+
+const _SOIL_DEFAULTS = let raw = load_soil_reference_params()
+    cst = raw["constants"]
+    num = raw["numerical"]
+    dk_can = raw["disordered_kinetics"]["pnas_2026"]
+    dk_ill = raw["disordered_kinetics"]["pnas_2026_illustration"]
+    dk_cru = raw["disordered_kinetics"]["pnas_2026_cru_global_fit"]
+    dk_blo = raw["disordered_kinetics"]["pnas_2026_blodgett_cru_fit"]
+    dk_xi = raw["disordered_kinetics"]["xi_curves"]
+    (
+        seconds_per_year = _ext_dec_rat(cst["seconds_per_year"]),
+        seconds_per_year_f64 = Float64(cst["seconds_per_year"]),
+        gas_constant_kj = _ext_dec_rat(cst["gas_constant_kj"]),
+        freezing_point = _ext_dec_rat(cst["freezing_point"]),
+        cm2_to_m2 = _ext_dec_rat(cst["cm2_to_m2"]),
+        mm_to_m = _ext_dec_rat(cst["mm_to_m"]),
+        q10_decade_k = _ext_dec_rat(cst["q10_decade_k"]),
+        phi1_taylor_cutoff = _ext_dec_rat(num["phi1_taylor_cutoff"]),
+        fd_temp_step_f32 = Float32(num["fd_temp_step_f32"]),
+        fd_temp_step_f64 = Float64(num["fd_temp_step_f64"]),
+        uniform_rel_tol_f32 = Float32(num["uniform_rel_tol_f32"]),
+        uniform_rel_tol_f64 = Float64(num["uniform_rel_tol_f64"]),
+        uniform_floor_f32 = Float32(num["uniform_floor_f32"]),
+        uniform_floor_f64 = Float64(num["uniform_floor_f64"]),
+        probe_temps_k = Tuple(_ext_dec_rat(v) for v in num["probe_temps_k"]),
+        pnas = (
+            default_top_dz = _ext_dec_rat(dk_can["default_top_dz_m"]),
+            default_bot_dz = _ext_dec_rat(dk_can["default_bot_dz_m"]),
+            canonical = (
+                mu_ea = _ext_dec_rat(dk_can["mu_ea_kj_mol"]),
+                sigma_ea = _ext_dec_rat(dk_can["sigma_ea_kj_mol"]),
+                tau_ref = _ext_dec_rat(dk_can["tau_ref_yr"]),
+                t_ref = _ext_dec_rat(dk_can["t_ref_k"]),
+                d_cm2_yr = _ext_dec_rat(dk_can["d_cm2_yr"]),
+                v_mm_yr = _ext_dec_rat(dk_can["v_ref_mm_yr"]),
+                root_fraction = _ext_dec_rat(dk_can["root_fraction"]),
+                root_efolding = _ext_dec_rat(dk_can["root_efolding_m"]),
+            ),
+            illustration = (
+                mu_ea = _ext_dec_rat(dk_ill["mu_ea_kj_mol"]),
+                sigma_ea = _ext_dec_rat(dk_ill["sigma_ea_kj_mol"]),
+                tau_ref = _ext_dec_rat(dk_ill["tau_ref_yr"]),
+                t_ref = _ext_dec_rat(dk_ill["t_ref_k"]),
+                d_cm2_yr = _ext_dec_rat(dk_can["d_cm2_yr"]),
+                v_mm_yr = _ext_dec_rat(dk_can["v_ref_mm_yr"]),
+                root_fraction = _ext_dec_rat(dk_can["root_fraction"]),
+                root_efolding = _ext_dec_rat(dk_can["root_efolding_m"]),
+            ),
+            cru_global_fit = (
+                mu_ea = _ext_dec_rat(dk_cru["mu_ea_kj_mol"]),
+                sigma_ea = _ext_dec_rat(dk_cru["sigma_ea_kj_mol"]),
+                tau_ref = _ext_dec_rat(dk_cru["tau_ref_yr"]),
+                t_ref = _ext_dec_rat(dk_cru["t_ref_k"]),
+                d_cm2_yr = _ext_dec_rat(dk_cru["d_cm2_yr"]),
+                v_mm_yr = _ext_dec_rat(dk_cru["v_ref_mm_yr"]),
+                root_fraction = _ext_dec_rat(dk_cru["root_fraction"]),
+                root_efolding = _ext_dec_rat(dk_cru["root_efolding_m"]),
+            ),
+            blodgett_cru_fit = (
+                mu_ea = _ext_dec_rat(dk_blo["mu_ea_kj_mol"]),
+                sigma_ea = _ext_dec_rat(dk_blo["sigma_ea_kj_mol"]),
+                tau_ref = _ext_dec_rat(dk_blo["tau_ref_yr"]),
+                t_ref = _ext_dec_rat(dk_blo["t_ref_k"]),
+                d_cm2_yr = _ext_dec_rat(dk_blo["d_cm2_yr"]),
+                v_mm_yr = _ext_dec_rat(dk_blo["v_mm_yr"]),
+                root_fraction = _ext_dec_rat(dk_blo["root_fraction"]),
+                root_efolding = _ext_dec_rat(dk_blo["root_efolding_m"]),
+            ),
+            xi = (
+                catanf_c1 = _ext_dec_rat(dk_xi["catanf_c1"]),
+                catanf_c2 = _ext_dec_rat(dk_xi["catanf_c2"]),
+                catanf_c3 = _ext_dec_rat(dk_xi["catanf_c3"]),
+                catanf_c4 = _ext_dec_rat(dk_xi["catanf_c4"]),
+                catanf_floor_scale = _ext_dec_rat(dk_xi["catanf_floor_scale"]),
+                catanf_floor_tc = _ext_dec_rat(dk_xi["catanf_floor_tc"]),
+                rothc_min_tc = _ext_dec_rat(dk_xi["rothc_min_tc"]),
+                rothc_num = _ext_dec_rat(dk_xi["rothc_num"]),
+                rothc_exp_num = _ext_dec_rat(dk_xi["rothc_exp_num"]),
+                rothc_tc_shift = _ext_dec_rat(dk_xi["rothc_tc_shift"]),
+            ),
+        ),
+    )
+end
 
 const _expm_step_operators = expm_affine_operators
 const _expm_step_state = expm_affine_step
@@ -103,7 +202,7 @@ end
     T = typeof(x)
     P = primal_float_type(T)
     xp = abs(primal_value(x))
-    if xp > P(1) / P(4)
+    if xp > _srat(P, _SOIL_DEFAULTS.phi1_taylor_cutoff)
         em = expm1(-x)
         phi1 = (-em) / x
         om = xp >= one(P) ? (one(T) - phi1) : (x + em) / x
@@ -178,7 +277,7 @@ end
 
 @inline function _safe_temp_step(::Type{T}, env::SoilEnvironment, routing::AbstractTemperatureRouting) where {T<:Real}
     P = primal_float_type(T)
-    h_base = P === Float32 ? P(1.0f-2) : (P === Float64 ? P(1.0e-5) : cbrt(eps(P)))
+    h_base = P === Float32 ? P(_SOIL_DEFAULTS.fd_temp_step_f32) : (P === Float64 ? P(_SOIL_DEFAULTS.fd_temp_step_f64) : cbrt(eps(P)))
     h_lim = primal_value(routed_temperature(routing, env)) / P(4)
     if routing isa TopLayerFreezeGateRouting
         h_lim = min(h_lim, primal_value(env.t_top_soil) / P(4))
@@ -272,7 +371,7 @@ function DisorderedSoilModel(
     moisture::AbstractMoistureScalar = NoMoistureScalar(),
     oxygen::AbstractOxygenScalar = NoOxygenScalar(),
     routing::AbstractTemperatureRouting = SoilTempRouting(),
-    seconds_per_year::Real = 31557600.0,
+    seconds_per_year::Real = _SOIL_DEFAULTS.seconds_per_year_f64,
 )
     if dk_model isa AbstractLayeredModel
         throw(ArgumentError(
@@ -287,7 +386,7 @@ function DisorderedSoilModel(
     t_gate = temperature_gate === nothing ? ConstantTempScalar(one(FT)) : temperature_gate
     require_same_precision(DisorderedSoilModel, t_gate, seconds_per_year)
 
-    r_default = P === Float64 ? FT(R_GAS) : FT(P(8314462618) / P(1000000000000))
+    r_default = P === Float64 ? FT(R_GAS) : FT(_srat(P, _SOIL_DEFAULTS.gas_constant_kj))
     if dk_model isa DKModel
         if dk_model.dist isa GaussianEa && P !== Float64
             xs, us = _gh_normalized(P, length(dk_model.E))
@@ -354,7 +453,7 @@ function pool_activation_energies(
     t_eff = T(t_routed)
     h = _safe_temp_step(T, env, m.routing)
     two_h = h + h
-    r_kj = m.log_prefactor !== nothing ? T(m.gas_constant) : T(P(8314462618) / P(1000000000000))
+    r_kj = m.log_prefactor !== nothing ? T(m.gas_constant) : T(_srat(P, _SOIL_DEFAULTS.gas_constant_kj))
     rt2 = r_kj * t_eff * t_eff
     n = npools(m)
 
@@ -433,7 +532,7 @@ end
 @inline _xi_typed(::Type{P}, r::ArrheniusXi, t_eff) where {P} =
     exp((P(r.Ea_ref) / P(r.R)) * (inv(P(r.Tref)) - inv(t_eff)))
 @inline _xi_typed(::Type{P}, r::Q10Xi, t_eff) where {P} =
-    P(r.q10) ^ ((t_eff - P(r.Tref)) / P(10))
+    P(r.q10) ^ ((t_eff - P(r.Tref)) / _srat(P, _SOIL_DEFAULTS.q10_decade_k))
 
 @inline function _cast_precision(::Type{P}, ref, val) where {P<:AbstractFloat}
     V = typeof(val)
@@ -444,27 +543,31 @@ end
 
 @inline function _catanf_typed(::Type{P}, tc) where {P}
     pi_p = P(pi)
-    c1 = P(1175) / P(100)
-    c2 = P(297) / P(10)
-    c3 = P(31) / P(1000)
-    c4 = P(154) / P(10)
+    xi_p = _SOIL_DEFAULTS.pnas.xi
+    c1 = _srat(P, xi_p.catanf_c1)
+    c2 = _srat(P, xi_p.catanf_c2)
+    c3 = _srat(P, xi_p.catanf_c3)
+    c4 = _srat(P, xi_p.catanf_c4)
     raw = c1 + (c2 / pi_p) * atan(pi_p * c3 * (tc - c4))
-    floor_val = (P(1) / P(100)) * (c1 + (c2 / pi_p) * atan(pi_p * c3 * (P(30) - c4)))
+    floor_val = _srat(P, xi_p.catanf_floor_scale) *
+        (c1 + (c2 / pi_p) * atan(pi_p * c3 * (_srat(P, xi_p.catanf_floor_tc) - c4)))
     return primal_value(raw) >= primal_value(floor_val) ? raw : oftype(raw, floor_val)
 end
 
 @inline function _xi_typed(::Type{P}, r::CenturyArctanXi, t_eff) where {P}
-    t0 = P(27315) / P(100)
+    t0 = _srat(P, _SOIL_DEFAULTS.freezing_point)
     return _catanf_typed(P, t_eff - t0) / _catanf_typed(P, P(r.Tref) - t0)
 end
 
 @inline function _rothc_typed(::Type{P}, tc) where {P}
-    primal_value(tc) < P(-5) && return zero(tc)
-    return (P(4791) / P(100)) / (one(tc) + exp((P(10606) / P(100)) / (tc + P(1827) / P(100))))
+    xi_p = _SOIL_DEFAULTS.pnas.xi
+    primal_value(tc) < _srat(P, xi_p.rothc_min_tc) && return zero(tc)
+    return _srat(P, xi_p.rothc_num) /
+        (one(tc) + exp(_srat(P, xi_p.rothc_exp_num) / (tc + _srat(P, xi_p.rothc_tc_shift))))
 end
 
 @inline function _xi_typed(::Type{P}, r::RothCXi, t_eff) where {P}
-    t0 = P(27315) / P(100)
+    t0 = _srat(P, _SOIL_DEFAULTS.freezing_point)
     return _rothc_typed(P, t_eff - t0) / _rothc_typed(P, P(r.Tref) - t0)
 end
 
@@ -764,65 +867,35 @@ end
 
 @inline _default_pnas_rgas(::Type{Float64}) = R_GAS
 @inline _default_pnas_rgas(::Type{P}) where {P<:AbstractFloat} =
-    P(8314462618) / P(1000000000000)
+    _srat(P, _SOIL_DEFAULTS.gas_constant_kj)
 
 function _pnas_preset_params(::Type{P}, preset::Symbol) where {P<:AbstractFloat}
-    t_ref = P(28315) / P(100)
-    mu_ea = P(55)
-    root_frac = P(1) / P(4)
-    if preset === :canonical
-        return (;
-            mu_ea,
-            sigma_ea = P(5),
-            tau_ref = P(11766183441958892) / P(1000000000000000),
-            t_ref,
-            d_cm2_yr = P(31232055166201125) / P(10000000000000000),
-            v_mm_yr = P(12979520793176383) / P(100000000000000000),
-            root_fraction = root_frac,
-            root_efolding = P(1) / P(4),
-        )
+    raw = if preset === :canonical
+        _SOIL_DEFAULTS.pnas.canonical
     elseif preset === :illustration
-        return (;
-            mu_ea,
-            sigma_ea = P(5),
-            tau_ref = P(10),
-            t_ref,
-            d_cm2_yr = P(31232055166201125) / P(10000000000000000),
-            v_mm_yr = P(12979520793176383) / P(100000000000000000),
-            root_fraction = root_frac,
-            root_efolding = P(1) / P(4),
-        )
+        _SOIL_DEFAULTS.pnas.illustration
     elseif preset === :cru_global_fit
-        # DisorderedKinetics.jl/analysis/paper/manuscript-fit.txt
-        return (;
-            mu_ea,
-            sigma_ea = P(5253650685926317) / P(1000000000000000),
-            tau_ref = P(11766183441958892) / P(1000000000000000),
-            t_ref,
-            d_cm2_yr = P(31232055166201125) / P(10000000000000000),
-            v_mm_yr = P(12979520793176383) / P(100000000000000000),
-            root_fraction = root_frac,
-            root_efolding = P(1) / P(4),
-        )
+        _SOIL_DEFAULTS.pnas.cru_global_fit
     elseif preset === :blodgett_cru_fit
-        # DisorderedKinetics.jl/output/paper-cru/fit/blodgett.txt
-        return (;
-            mu_ea,
-            sigma_ea = P(5283381381643809) / P(1000000000000000),
-            tau_ref = P(11102237529245388) / P(1000000000000000),
-            t_ref,
-            d_cm2_yr = P(3152289835720066) / P(1000000000000000),
-            v_mm_yr = P(14335533897789736) / P(10000000000000000),
-            root_fraction = root_frac,
-            root_efolding = one(P),
-        )
+        _SOIL_DEFAULTS.pnas.blodgett_cru_fit
+    else
+        throw(ArgumentError(
+            "unknown PNAS preset :$preset; expected :canonical, :illustration, :cru_global_fit, or :blodgett_cru_fit",
+        ))
     end
-    throw(ArgumentError(
-        "unknown PNAS preset :$preset; expected :canonical, :illustration, :cru_global_fit, or :blodgett_cru_fit",
-    ))
+    return (;
+        mu_ea = _srat(P, raw.mu_ea),
+        sigma_ea = _srat(P, raw.sigma_ea),
+        tau_ref = _srat(P, raw.tau_ref),
+        t_ref = _srat(P, raw.t_ref),
+        d_cm2_yr = _srat(P, raw.d_cm2_yr),
+        v_mm_yr = _srat(P, raw.v_mm_yr),
+        root_fraction = _srat(P, raw.root_fraction),
+        root_efolding = _srat(P, raw.root_efolding),
+    )
 end
 
-function pnas_dk_model(;
+function _raw_pnas_dk_model(;
     preset::Symbol = :canonical,
     mu_ea::Union{Nothing,Real} = nothing,
     sigma_ea::Union{Nothing,Real} = nothing,
@@ -845,6 +918,42 @@ function pnas_dk_model(;
     )
 end
 
+@inline function _require_f64_dk_param(val, name::Symbol)
+    val === nothing && return nothing
+    if !(val isa Float64)
+        throw(ArgumentError(
+            "pnas_dk_model keyword `$name` must be Float64 (got $(typeof(val))); DisorderedKinetics.DKModel stores Float64-only fields and cannot propagate dual numbers or non-Float64 scalars — use pnas_disordered_soil_model(FT; ...) instead",
+        ))
+    end
+    isfinite(val) || throw(ArgumentError("pnas_dk_model keyword `$name` must be finite"))
+    return nothing
+end
+
+function pnas_dk_model(;
+    preset::Symbol = :canonical,
+    mu_ea::Union{Nothing,Real} = nothing,
+    sigma_ea::Union{Nothing,Real} = nothing,
+    tau_ref::Union{Nothing,Real} = nothing,
+    t_ref::Union{Nothing,Real} = nothing,
+    n_nodes::Integer = 28,
+    gas_constant::Real = R_GAS,
+)
+    _require_f64_dk_param(mu_ea, :mu_ea)
+    _require_f64_dk_param(sigma_ea, :sigma_ea)
+    _require_f64_dk_param(tau_ref, :tau_ref)
+    _require_f64_dk_param(t_ref, :t_ref)
+    _require_f64_dk_param(gas_constant, :gas_constant)
+    return _raw_pnas_dk_model(;
+        preset = preset,
+        mu_ea = mu_ea,
+        sigma_ea = sigma_ea,
+        tau_ref = tau_ref,
+        t_ref = t_ref,
+        n_nodes = n_nodes,
+        gas_constant = gas_constant,
+    )
+end
+
 function pnas_disordered_soil_model(
     ::Type{FT} = Float64;
     preset::Symbol = :canonical,
@@ -858,7 +967,7 @@ function pnas_disordered_soil_model(
     moisture::AbstractMoistureScalar = NoMoistureScalar(),
     oxygen::AbstractOxygenScalar = NoOxygenScalar(),
     routing::AbstractTemperatureRouting = SoilTempRouting(),
-    seconds_per_year::Real = FT(primal_float_type(FT)(31557600)),
+    seconds_per_year::Real = FT(_srat(primal_float_type(FT), _SOIL_DEFAULTS.seconds_per_year)),
 ) where {FT<:Real}
     P0 = primal_float_type(FT)
     pars = _pnas_preset_params(P0, preset)
@@ -890,7 +999,7 @@ function pnas_disordered_soil_model(
         typeof(tref_arg), typeof(gas_constant), typeof(seconds_per_year),
     )
     P = primal_float_type(FT_eff)
-    dk = pnas_dk_model(;
+    dk = _raw_pnas_dk_model(;
         preset = preset, mu_ea = mu_arg, sigma_ea = sig_arg,
         tau_ref = tau_arg, t_ref = tref_arg, n_nodes = n_int, gas_constant = gas_constant,
     )
@@ -925,7 +1034,7 @@ function VerticalSoilColumn(
     depth_efolding::Union{Nothing,Real} = nothing,
     bottom_boundary::Symbol = :closed,
     bottom_advection::Union{Nothing,Real} = nothing,
-    seconds_per_year::Real = 31557600.0,
+    seconds_per_year::Real = _SOIL_DEFAULTS.seconds_per_year_f64,
 )
     require_same_precision(VerticalSoilColumn, moisture, oxygen, routing, seconds_per_year)
     temperature_gate !== nothing && require_same_precision(VerticalSoilColumn, temperature_gate, seconds_per_year)
@@ -969,8 +1078,8 @@ function pnas_vertical_soil_column(
     ::Type{FT} = Float64;
     preset::Symbol = :canonical,
     dz::AbstractVector{<:Real} = vcat(
-        fill(FT(primal_float_type(FT)(1) / primal_float_type(FT)(10)), 10),
-        fill(FT(primal_float_type(FT)(1) / primal_float_type(FT)(4)), 4),
+        fill(FT(_srat(primal_float_type(FT), _SOIL_DEFAULTS.pnas.default_top_dz)), 10),
+        fill(FT(_srat(primal_float_type(FT), _SOIL_DEFAULTS.pnas.default_bot_dz)), 4),
     ),
     mu_ea::Union{Nothing,Real} = nothing,
     sigma_ea::Union{Nothing,Real} = nothing,
@@ -989,7 +1098,7 @@ function pnas_vertical_soil_column(
     depth_efolding::Union{Nothing,Real} = nothing,
     bottom_boundary::Symbol = :closed,
     bottom_advection::Union{Nothing,Real} = nothing,
-    seconds_per_year::Real = FT(primal_float_type(FT)(31557600)),
+    seconds_per_year::Real = FT(_srat(primal_float_type(FT), _SOIL_DEFAULTS.seconds_per_year)),
 ) where {FT<:Real}
     P0 = primal_float_type(FT)
     pars = _pnas_preset_params(P0, preset)
@@ -1036,8 +1145,8 @@ function pnas_vertical_soil_column(
         routing = routing,
         seconds_per_year = sec,
     )
-    d_m2_s = (FT_eff(d_arg) * FT_eff(inv(P(10000)))) / sec
-    v_m_s = (FT_eff(v_arg) * FT_eff(inv(P(1000)))) / sec
+    d_m2_s = (FT_eff(d_arg) * FT_eff(_srat(P, _SOIL_DEFAULTS.cm2_to_m2))) / sec
+    v_m_s = (FT_eff(v_arg) * FT_eff(_srat(P, _SOIL_DEFAULTS.mm_to_m))) / sec
     w_in = surface_and_root_input_weights(
         dz;
         root_fraction = FT_eff(rf_arg),
@@ -1190,11 +1299,11 @@ function to_disordered_kinetics_model(
     B_yr = Float64.(primal_value.(B_sec .* seconds_per_year))
     n = size(B_yr, 1)
     rates_yr = Float64[-B_yr[j, j] for j in 1:n]
-    all(>(0.0), rates_yr) ||
+    all(>(zero(Float64)), rates_yr) ||
         throw(DomainError(rates_yr, "to_disordered_kinetics_model requires strictly positive pool decay rates at env_ref"))
     A_mat = Matrix{Float64}(undef, n, n)
     for j in 1:n, i in 1:n
-        A_mat[i, j] = i == j ? -1.0 : B_yr[i, j] / rates_yr[j]
+        A_mat[i, j] = i == j ? -one(Float64) : B_yr[i, j] / rates_yr[j]
     end
     xi_r = environmental_modifier(cascade.modifier, env_ref)
     xi_resp = SoilBGCTemperatureXi(cascade.modifier, env_ref, xi_r)
@@ -1219,8 +1328,8 @@ function _uniform_probe_temperatures(
             push!(cands, ti)
         end
     end
-    for num in (29315, 28315, 30315)
-        tf = T(P(num) / P(100))
+    for r_probe in _SOIL_DEFAULTS.probe_temps_k
+        tf = T(_srat(P, r_probe))
         if all(c -> primal_value(c) != primal_value(tf), cands)
             push!(cands, tf)
         end
@@ -1235,8 +1344,8 @@ function _check_layer_uniform_nonthermal!(
     length(layer_envs_ref) <= 1 && return nothing
     e1 = first(layer_envs_ref)
     P_env = primal_float_type(typeof(e1.t_soil))
-    rel_tol = P_env === Float32 ? P_env(1.0f-5) : P_env(1.0e-10)
-    floor_tol = P_env === Float32 ? P_env(1.0f-30) : P_env(1.0e-30)
+    rel_tol = P_env === Float32 ? P_env(_SOIL_DEFAULTS.uniform_rel_tol_f32) : P_env(_SOIL_DEFAULTS.uniform_rel_tol_f64)
+    floor_tol = P_env === Float32 ? P_env(_SOIL_DEFAULTS.uniform_floor_f32) : P_env(_SOIL_DEFAULTS.uniform_floor_f64)
     err_msg = "DisorderedKinetics.AbstractLayeredModel requires layer-uniform non-temperature modifiers across layer_envs_ref; use column_profile_diagnostics for depth-varying moisture/oxygen columns"
     if base isa CompartmentalCascade && base.modifier isa AbstractVector
         ax = axes(base.base_rates, 1)
@@ -1310,7 +1419,7 @@ function to_disordered_kinetics_column(
     sec_f64 = Float64(primal_value(seconds_per_year))
     dz_f64 = Float64[Float64(primal_value(x)) for x in col.dz]
     w_f64 = Float64[Float64(primal_value(x)) for x in col.input_weights]
-    d_f64 = isempty(col.diffusivity) ? 0.0 : Float64[Float64(primal_value(x)) * sec_f64 for x in col.diffusivity]
+    d_f64 = isempty(col.diffusivity) ? zero(Float64) : Float64[Float64(primal_value(x)) * sec_f64 for x in col.diffusivity]
     v_f64 = Float64[Float64(primal_value(x)) * sec_f64 for x in col.advection]
     if all(iszero, v_f64)
         return LayeredModel(

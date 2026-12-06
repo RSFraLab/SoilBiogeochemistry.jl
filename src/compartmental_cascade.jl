@@ -197,7 +197,7 @@ end
 
 @inline function _safe_temp_step(::Type{T}, env::SoilEnvironment, routing::AbstractTemperatureRouting) where {T<:Real}
     P = primal_float_type(T)
-    h_base = P === Float32 ? P(1.0f-2) : (P === Float64 ? P(1.0e-5) : cbrt(eps(P)))
+    h_base = P === Float32 ? P(_SOIL_DEFAULTS.fd_temp_step_f32) : (P === Float64 ? P(_SOIL_DEFAULTS.fd_temp_step_f64) : cbrt(eps(P)))
     t_r = primal_value(routed_temperature(routing, env))
     h_lim = t_r / P(4)
     if routing isa TopLayerFreezeGateRouting
@@ -233,7 +233,7 @@ function pool_activation_energies(
     ax = axes(model.base_rates, 1)
     T = _modifier_result_type(model, env)
     P = primal_float_type(T)
-    r_kj = T(P(8314462618) / P(1000000000000))
+    r_kj = T(_srat(P, _SOIL_DEFAULTS.gas_constant_kj))
     out = similar(model.base_rates, T)
     @inbounds for j in ax
         mod_j = model.modifier isa AbstractRateModifier ? model.modifier : model.modifier[j]
@@ -654,13 +654,14 @@ function century_3pool_cascade(
         throw(DimensionMismatch("century_3pool_cascade requires 3 pools"))
     s, c = FT(sand), FT(clay)
     P = primal_float_type(FT)
-    eftext = FT(P(25) / P(100)) + FT(P(75) / P(100)) * s
-    p1co2 = FT(P(17) / P(100)) + FT(P(68) / P(100)) * s
-    fps1s3 = FT(P(3) / P(1000)) + FT(P(32) / P(1000)) * c
+    cc = _SOIL_DEFAULTS.century_cascade
+    eftext = FT(_srat(P, cc.eftext_c0)) + FT(_srat(P, cc.eftext_sand)) * s
+    p1co2 = FT(_srat(P, cc.p1co2_c0)) + FT(_srat(P, cc.p1co2_sand)) * s
+    fps1s3 = FT(_srat(P, cc.fps1s3_c0)) + FT(_srat(P, cc.fps1s3_clay)) * c
     fps1s2 = one(FT) - p1co2 - fps1s3
-    fps2s3 = FT(P(3) / P(1000)) + FT(P(9) / P(1000)) * c
-    fps2s1 = one(FT) - FT(P(55) / P(100)) - fps2s3
-    fps3s1 = FT(P(45) / P(100))
+    fps2s3 = FT(_srat(P, cc.fps2s3_c0)) + FT(_srat(P, cc.fps2s3_clay)) * c
+    fps2s1 = one(FT) - FT(_srat(P, cc.fps2s1_resp)) - fps2s3
+    fps3s1 = FT(_srat(P, cc.fps3s1))
 
     A = FT[
         -1       fps2s1   fps3s1;
@@ -703,12 +704,13 @@ function rothc_4pool_cascade(
         throw(ArgumentError("clay_percent must lie in [0, 100]"))
     primal_value(r) >= 0 || throw(ArgumentError("dpm_rpm_ratio must be nonnegative"))
     P = primal_float_type(FT)
-    x = FT(P(167) / P(100)) * (
-        FT(P(185) / P(100)) + FT(P(160) / P(100)) * exp(FT(P(-786) / P(10000)) * cp)
+    rc = _SOIL_DEFAULTS.rothc_cascade
+    x = FT(_srat(P, rc.x_mult)) * (
+        FT(_srat(P, rc.x_c0)) + FT(_srat(P, rc.x_amp)) * exp(FT(_srat(P, rc.x_clay_exp)) * cp)
     )
     ret = inv(one(FT) + x)
-    f_bio = FT(P(46) / P(100)) * ret
-    f_hum = FT(P(54) / P(100)) * ret
+    f_bio = FT(_srat(P, rc.f_bio_share)) * ret
+    f_hum = FT(_srat(P, rc.f_hum_share)) * ret
     one_m_bio = one(FT) - f_bio
     one_m_hum = one(FT) - f_hum
 

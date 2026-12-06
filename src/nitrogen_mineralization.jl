@@ -57,15 +57,15 @@ SoilNitrogenParameters(fields::Vararg{Real,10}) =
 
 function SoilNitrogenParameters(;
     cn_som_target::Real,
-    cn_litter_default::Real = oftype(cn_som_target, 45),
-    immob_km_kg_m2::Real = oftype(cn_som_target, 5) / oftype(cn_som_target, 10000),
+    cn_litter_default::Real = oftype(cn_som_target, _srat(typeof(cn_som_target), _SOIL_DEFAULTS.nitrogen.cn_litter_default)),
+    immob_km_kg_m2::Real = oftype(cn_som_target, _srat(typeof(cn_som_target), _SOIL_DEFAULTS.nitrogen.immob_km_kg_m2)),
     plant_uptake_vmax_s::Real,
-    plant_uptake_km_kg_m2::Real = oftype(cn_som_target, 1) / oftype(cn_som_target, 1000),
+    plant_uptake_km_kg_m2::Real = oftype(cn_som_target, _srat(typeof(cn_som_target), _SOIL_DEFAULTS.nitrogen.plant_uptake_km_kg_m2)),
     leach_rate_s::Real = zero(cn_som_target),
     denit_rate_s::Real = zero(cn_som_target),
     bnf_n_dep_flux_s::Real = zero(cn_som_target),
-    root_uptake_efolding_m::Real = oftype(cn_som_target, 3) / oftype(cn_som_target, 10),
-    humification_tau_s::Real = oftype(cn_som_target, 2592000),
+    root_uptake_efolding_m::Real = oftype(cn_som_target, _srat(typeof(cn_som_target), _SOIL_DEFAULTS.nitrogen.root_uptake_efolding_m)),
+    humification_tau_s::Real = oftype(cn_som_target, _srat(typeof(cn_som_target), _SOIL_DEFAULTS.nitrogen.humification_tau_s)),
 )
     return SoilNitrogenParameters(
         cn_som_target, cn_litter_default, immob_km_kg_m2,
@@ -271,19 +271,21 @@ end
 
 @inline function _layer_n_env_scalars(env::SoilEnvironment, ::Type{T}) where {T<:Real}
     P = primal_float_type(T)
+    nd = _SOIL_DEFAULTS.nitrogen
     t_s = T(env.t_soil)
-    t_frz = T(P(27315) / P(100))
-    t_ref = T(P(28815) / P(100))
+    t_frz = T(_srat(P, _SOIL_DEFAULTS.freezing_point))
+    t_ref = T(_srat(P, nd.t_ref_k))
     # Smooth unfrozen thermal scalar for root N uptake (Q10 = 1.8 above freezing, smooth ramp across [-3, +2] C)
-    s_frz = T(P(5) / P(2))
-    u_temp = T(P(1) / P(2)) * (one(T) + tanh((t_s - t_frz) / s_frz))
-    f_q10 = exp(log(T(P(18) / P(10))) * ((t_s - t_ref) / T(P(10))))
+    s_frz = T(_srat(P, nd.freeze_ramp_width_k))
+    half = T(_srat(P, _SOIL_DEFAULTS.expm_norm_half))
+    u_temp = half * (one(T) + tanh((t_s - t_frz) / s_frz))
+    f_q10 = exp(log(T(_srat(P, nd.uptake_q10))) * ((t_s - t_ref) / T(_srat(P, _SOIL_DEFAULTS.q10_decade_k))))
     f_temp_up = u_temp * f_q10
 
-    th_sat = primal_max(T(env.theta_sat), T(P(1) / P(1000)))
+    th_sat = primal_max(T(env.theta_sat), T(_srat(P, nd.min_theta_sat)))
     wfps_liq = primal_clamp(T(env.theta_liq) / th_sat, zero(T), one(T))
     # Liquid water accessibility for dissolved ion diffusion to roots & drainage
-    f_liq_up = (wfps_liq * wfps_liq) / (T(P(4) / P(100)) + wfps_liq * wfps_liq)
+    f_liq_up = (wfps_liq * wfps_liq) / (T(_srat(P, nd.liq_uptake_half_sq)) + wfps_liq * wfps_liq)
     f_liq_leach = wfps_liq * wfps_liq * u_temp
     # Denitrification rises sharply in warm waterlogged anoxic pores (WFPS_liq -> 1)
     f_denit = (wfps_liq * wfps_liq * wfps_liq * wfps_liq) * f_q10
@@ -306,12 +308,13 @@ end
     km_scale::T = one(T),
 ) where {T<:Real}
     P = primal_float_type(T)
+    nd = _SOIL_DEFAULTS.nitrogen
     c_av = c_curr_l + lit_c_l * dt_t
     n_org_av = n_org_curr_l + lit_n_l * dt_t
     rh_mass = primal_clamp(rh_l * dt_t, zero(T), c_av)
 
     # Regularized decomposed fraction f_resp in [0, 1] free of 0/0 at c_av == 0
-    c_reg = T(P === Float32 ? 1.0f-12 : (P === Float64 ? 1.0e-24 : eps(P)^2))
+    c_reg = T(P === Float32 ? nd.c_reg_f32 : (P === Float64 ? nd.c_reg_f64 : eps(P)^2))
     f_resp = primal_value(c_av) > zero(P) ?
         primal_clamp(rh_mass / (c_av + c_reg), zero(T), one(T)) : zero(T)
 
@@ -330,13 +333,13 @@ end
 
     km_imm_l = T(params.immob_km_kg_m2) * km_scale
     km_up_l = T(params.plant_uptake_km_kg_m2) * km_scale
-    s_rate = km_imm_l / tau_h * T(P(1) / P(1000))
+    s_rate = km_imm_l / tau_h * T(_srat(P, nd.citardauq_rate_mult))
     d_immob_pot = _citardauq_pos_part(df_net, s_rate)
     d_extra_min_pot = d_immob_pot - df_net # exact Citardauq identity psi_+(-x) == psi_+(x) - x >= 0
 
     # Bound homeostatic excess mineralization smoothly by remaining organic N stock
     extra_min_mass = if primal_value(n_org_rem) > zero(P)
-        k_ex = d_extra_min_pot / (n_org_rem + km_imm_l * T(P(1) / P(10000)))
+        k_ex = d_extra_min_pot / (n_org_rem + km_imm_l * T(_srat(P, nd.extra_min_km_mult)))
         n_org_rem * decay_fraction(k_ex, dt_t)
     else
         zero(T)
@@ -349,7 +352,7 @@ end
     # first via a C^inf hyperbolic minimum in [0, min(gross_min_s, d_immob_pot)], drawing on
     # bulk mineral N only for net immobilization excess.
     ab_sum = gross_min_s + d_immob_pot
-    disc_int = hypot(gross_min_s - d_immob_pot, T(P(2) / P(1000)) * ab_sum + s_rate)
+    disc_int = hypot(gross_min_s - d_immob_pot, T(_srat(P, nd.internal_ret_smooth)) * ab_sum + s_rate)
     f_imm_int_s = (T(P(2)) * gross_min_s * d_immob_pot) / (ab_sum + disc_int)
     s_min_from_org = gross_min_s - f_imm_int_s
     d_immob_ext = d_immob_pot - f_imm_int_s
@@ -513,7 +516,8 @@ function step_soil_cn(
     else
         dem = primal_max(T(plant_n_demand_s), zero(T))
         P = primal_float_type(T)
-        reg = T(P === Float32 ? 1.0f-15 : 1.0e-30)
+        nd = _SOIL_DEFAULTS.nitrogen
+        reg = T(P === Float32 ? nd.demand_reg_f32 : P(nd.demand_reg_f64))
         (v_up_raw * dem) / (v_up_raw + dem + reg)
     end
 
@@ -549,7 +553,7 @@ function step_soil_cn(
     external_n_input_s::Union{Nothing,Real} = nothing,
     runoff_scale::Real = one(dt),
     advection_scale::Real = one(FT),
-    deep_threshold_m::Real = oftype(dt, 1) / oftype(dt, 2),
+    deep_threshold_m::Real = oftype(dt, _srat(typeof(dt), _SOIL_DEFAULTS.nitrogen.deep_threshold_m)),
 ) where {FT}
     layer_envs = env_or_layers isa SoilEnvironment ? fill(env_or_layers, nlayers(col)) : env_or_layers
     require_same_precision(
@@ -612,11 +616,12 @@ function step_soil_cn(
         v_up_layers[l] = vl
         v_up_tot += vl
     end
+    nd = _SOIL_DEFAULTS.nitrogen
     dem_scale = if plant_n_demand_s === nothing
         one(T)
     else
         dem = primal_max(T(plant_n_demand_s), zero(T))
-        reg = T(P === Float32 ? 1.0f-15 : 1.0e-30)
+        reg = T(P === Float32 ? nd.demand_reg_f32 : P(nd.demand_reg_f64))
         dem / (v_up_tot + dem + reg)
     end
 
@@ -631,7 +636,9 @@ function step_soil_cn(
     n_org_mid = Vector{T}(undef, nl)
     n_min_mid = Vector{T}(undef, nl)
     f_mob_layer = Vector{T}(undef, nl)
-    c_reg_mob = T(P === Float32 ? 1.0f-12 : (P === Float64 ? 1.0e-24 : eps(P)^2))
+    c_reg_mob = T(P === Float32 ? nd.c_reg_f32 : (P === Float64 ? nd.c_reg_f64 : eps(P)^2))
+    top_share = T(_srat(P, nd.ext_n_top_share))
+    root_share = one(T) - top_share
 
     for l in 1:nl
         c_layer_0 = zero(T)
@@ -644,7 +651,7 @@ function step_soil_cn(
         lit_c_l = T(litter_c_flux) * w_in_l
         lit_n_l = T(lit_n) * w_in_l
         # External N deposition + root-symbiotic BNF enters topsoil + root profile
-        ext_n_l = T(ext_n) * (T(P(1) / P(2)) * (l == 1 ? one(T) : zero(T)) + T(P(1) / P(2)) * T(w_root[l]))
+        ext_n_l = T(ext_n) * (top_share * (l == 1 ? one(T) : zero(T)) + root_share * T(w_root[l]))
         rz_l = _layer_depth_scale(col, T, l)
 
         _, rh_l_raw = step_soil_carbon!(

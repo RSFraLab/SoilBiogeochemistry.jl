@@ -241,8 +241,11 @@ end
 CenturyWFPSMoisture(fields::Vararg{Real,5}) =
     CenturyWFPSMoisture{scalar_type(CenturyWFPSMoisture, fields...)}(fields...)
 CenturyWFPSMoisture(;
-    w_opt_pct::Real = 60.0, gauss_denom::Real = 800.0,
-    quad_a2::Real = 0.000371, quad_a1::Real = -0.0748, quad_a0::Real = 4.13,
+    w_opt_pct::Real = _SOIL_DEFAULTS.century_wfps.w_opt_pct_f64,
+    gauss_denom::Real = _SOIL_DEFAULTS.century_wfps.gauss_denom_f64,
+    quad_a2::Real = _SOIL_DEFAULTS.century_wfps.quad_a2_f64,
+    quad_a1::Real = _SOIL_DEFAULTS.century_wfps.quad_a1_f64,
+    quad_a0::Real = _SOIL_DEFAULTS.century_wfps.quad_a0_f64,
 ) = CenturyWFPSMoisture(w_opt_pct, gauss_denom, quad_a2, quad_a1, quad_a0)
 
 """
@@ -276,11 +279,11 @@ end
 DiffusiveBellMoisture(fields::Vararg{Real,5}) =
     DiffusiveBellMoisture{scalar_type(DiffusiveBellMoisture, fields...)}(fields...)
 function DiffusiveBellMoisture(;
-    theta_half::Real = 0.20,
-    d_oa::Real = oftype(theta_half, 167) / oftype(theta_half, 100),
-    o2_air_fraction::Real = oftype(theta_half, 2095) / oftype(theta_half, 10000),
-    porosity_exponent::Real = oftype(theta_half, 4) / oftype(theta_half, 3),
-    km_o2::Real = oftype(theta_half, 298) / oftype(theta_half, 100000),
+    theta_half::Real = _SOIL_DEFAULTS.diffusive_bell.theta_half_f64,
+    d_oa::Real = oftype(theta_half, _srat(typeof(theta_half), _SOIL_DEFAULTS.diffusive_bell.d_oa)),
+    o2_air_fraction::Real = oftype(theta_half, _srat(typeof(theta_half), _SOIL_DEFAULTS.diffusive_bell.o2_air_fraction)),
+    porosity_exponent::Real = oftype(theta_half, _srat(typeof(theta_half), _SOIL_DEFAULTS.diffusive_bell.porosity_exponent)),
+    km_o2::Real = oftype(theta_half, _srat(typeof(theta_half), _SOIL_DEFAULTS.diffusive_bell.km_o2)),
 )
     return DiffusiveBellMoisture(theta_half, d_oa, o2_air_fraction, porosity_exponent, km_o2)
 end

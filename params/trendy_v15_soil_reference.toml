@@ -4,8 +4,24 @@
 [constants]
 seconds_per_year = 31557600.0        # Julian year [s yr^-1] (365.25 * 86400)
 gas_constant = 8.314462618           # Universal gas constant [J mol^-1 K^-1]
+gas_constant_kj = 0.008314462618     # Universal gas constant [kJ mol^-1 K^-1]
 freezing_point = 273.15              # Water freezing point at 1 atm [K]
 radiocarbon_decay_yr = 0.00012096809 # 1 / 8266.64 [yr^-1] (Godwin mean life 8267 yr)
+permil_scale = 1000.0                # [permil] (1000 * (F14C - 1))
+cm2_to_m2 = 0.0001                   # [m^2 cm^-2]
+mm_to_m = 0.001                      # [m mm^-1]
+q10_decade_k = 10.0                  # [K]
+
+[numerical]
+phi1_taylor_cutoff = 0.25            # [-] (|k * dt| threshold for phi_1 Taylor series)
+expm_norm_half = 0.5                 # [-] (1-norm threshold for zero scaling-squaring steps)
+fd_temp_step_f32 = 0.01              # [K] (Float32 finite-difference step for activation energy)
+fd_temp_step_f64 = 1.0e-5            # [K] (Float64 finite-difference step for activation energy)
+uniform_rel_tol_f32 = 1.0e-5         # [-] (Float32 layer-uniformity check tolerance)
+uniform_rel_tol_f64 = 1.0e-10        # [-] (Float64 layer-uniformity check tolerance)
+uniform_floor_f32 = 1.0e-30          # [s^-1]
+uniform_floor_f64 = 1.0e-30          # [s^-1]
+probe_temps_k = [293.15, 283.15, 303.15] # [K]
 
 [temperature.clm6_q10]
 # CTSM SoilBiogeochemDecompCascadeBGCMod.F90:791-815
@@ -99,6 +115,22 @@ q10_frozen = 200.5
 [temperature.sdgvm_eot]
 # SDGVM soil.f:295-318, 1082-1105 (piecewise-linear eot on monthly T_air + 0 C shutoff; +7.60%/K at 20 C)
 t_freeze = 273.15             # [K]
+tc_max = 47.0                 # [degC]
+knot_1 = 10.0                 # [degC]
+knot_2 = 20.0                 # [degC]
+knot_3 = 30.0                 # [degC]
+knot_4 = 40.0                 # [degC]
+c0_seg1 = 0.03                # [-]
+slope_seg1 = 0.013            # [K^-1]
+c0_seg2 = 0.16                # [-]
+slope_seg2 = 0.034            # [K^-1]
+c0_seg3 = 0.50                # [-]
+slope_seg3 = 0.038            # [K^-1]
+c0_seg4 = 0.88                # [-]
+slope_seg4 = 0.008            # [K^-1]
+c0_seg5 = 0.96                # [-]
+slope_seg5_num = 1.0          # [-] (slope_seg5 = -1 / 70 K^-1)
+slope_seg5_den = 70.0         # [K]
 
 [temperature.gdstem_lloyd_taylor]
 # GDSTEM (TEM) tmcrb_gds.cpp:435-465 (setDQ10LT on T_air, T_ref = 298.15 K, clamped at -40 C; +7.22%/K to air)
@@ -264,6 +296,16 @@ base_rates_yr = [7.3, 0.2, 0.0045] # [yr^-1] (note: active scaled by eftext in b
 sand = 0.5
 clay = 0.2
 input_fractions = [0.60, 0.40, 0.0]
+eftext_c0 = 0.25
+eftext_sand = 0.75
+p1co2_c0 = 0.17
+p1co2_sand = 0.68
+fps1s3_c0 = 0.003
+fps1s3_clay = 0.032
+fps2s3_c0 = 0.003
+fps2s3_clay = 0.009
+fps2s1_resp = 0.55
+fps3s1 = 0.45
 
 [cascades.rothc_4pool]
 # Coleman & Jenkinson (1996) / JULES RothC 4-pool cascade (clay_percent = 23.4)
@@ -271,6 +313,12 @@ pool_names = ["dpm", "rpm", "bio", "hum"]
 base_rates_yr = [10.0, 0.3, 0.66, 0.02]
 clay_percent = 23.4
 dpm_rpm_ratio = 1.44
+x_mult = 1.67
+x_c0 = 1.85
+x_amp = 1.60
+x_clay_exp = -0.0786
+f_bio_share = 0.46
+f_hum_share = 0.54
 
 [cascades.dalec_2pool]
 # CARDAMOM DALEC.A1.C1.D2.F2.H3.P1.029 litter -> som 2-pool cascade
@@ -347,7 +395,36 @@ root_fraction = 0.25                # [-] (belowground root share of mineral-soi
 root_efolding_m = 0.25              # [m] (exponential root input e-folding depth)
 npp_input_fraction = 0.2674711069815171 # [-] (mineral-soil carbon input share of MODIS NPP)
 damping_depth_m = 2.0               # [m] (annual soil-temperature harmonic damping depth)
-koven_depth_efolding_m = 0.5        # [m] (Koven et al. 2013 CLM empirical depth suppression z_tau)
+koven_depth_efolding_m = 0.5        # [m] (Koven et al. 2013 CLM4.5 empirical depth suppression z_tau; CTSM5.1/CLM6.0 uses 10.0 m)
+default_top_dz_m = 0.10             # [m] (default top-10 layer thickness in 2 m PNAS column)
+default_bot_dz_m = 0.25             # [m] (default bottom-4 layer thickness in 2 m PNAS column)
+
+[vertical.ctsm6_default]
+# CTSM6 / CLM6.0 shipped netCDF parameters (ctsm60_params_cal115_c250813.nc):
+# decomp_depth_efolding was relaxed from 0.5 m (CLM4.5, Koven et al. 2013) to 10.0 m in CLM5/CTSM6.
+decomp_depth_efolding_m = 10.0      # [m] (decomp_depth_efolding in ctsm60_params_cal115_c250813.nc)
+som_diffus_cm2_yr = 1.0             # [cm^2 yr^-1] (som_diffus = 3.17098e-12 m^2 s^-1)
+cryoturb_diffus_cm2_yr = 5.0        # [cm^2 yr^-1] (cryoturb_diffusion_k = 1.58549e-11 m^2 s^-1)
+q10_hr = 1.5                        # [-] (q10_hr in ctsm60_params_cal115_c250813.nc)
+
+[vertical.clm45_koven]
+# Koven et al. (2013, Biogeosciences 10, 7109-7131) CLM4.5 strong empirical depth suppression
+decomp_depth_efolding_m = 0.5       # [m]
+som_diffus_cm2_yr = 1.0             # [cm^2 yr^-1]
+cryoturb_diffus_cm2_yr = 5.0        # [cm^2 yr^-1]
+
+[disordered_kinetics.xi_curves]
+# CENTURY catanf (somdec.f) and RothC temperature response parameters mirrored for typed extension dispatch
+catanf_c1 = 11.75
+catanf_c2 = 29.7
+catanf_c3 = 0.031
+catanf_c4 = 15.4
+catanf_floor_scale = 0.01
+catanf_floor_tc = 30.0
+rothc_min_tc = -5.0
+rothc_num = 47.91
+rothc_exp_num = 106.06
+rothc_tc_shift = 18.27
 
 [disordered_kinetics.pnas_2026_illustration]
 # DisorderedKinetics.jl/analysis/paper/paper.toml [illustration] (Fig. 1 schematic parameters)
@@ -384,6 +461,31 @@ v_mm_yr = 1.4335533897789736        # [mm yr^-1] (site-effective downward advect
 root_fraction = 0.25                # [-]
 root_efolding_m = 1.0               # [m] (Blodgett deep-root e-folding depth)
 
+
+[nitrogen.defaults]
+cn_litter_default = 45.0            # [kgC kgN^-1]
+immob_km_kg_m2 = 0.0005             # [kgN m^-2]
+plant_uptake_km_kg_m2 = 0.001       # [kgN m^-2]
+root_uptake_efolding_m = 0.30       # [m]
+humification_tau_s = 2592000.0      # [s] (30 days)
+deep_threshold_m = 0.50             # [m]
+ext_n_top_share = 0.50              # [-] (fraction of external BNF + N_dep entering top layer vs root profile)
+
+[nitrogen.env_scalars]
+t_ref_k = 288.15                    # [K] (15 degC root N uptake & denitrification reference)
+freeze_ramp_width_k = 2.5           # [K] (smooth unfrozen tanh width)
+uptake_q10 = 1.8                    # [-]
+min_theta_sat = 0.001               # [m^3 m^-3]
+liq_uptake_half_sq = 0.04           # [-] (WFPS_liq = 0.20 half-saturation squared)
+
+[nitrogen.numerical]
+c_reg_f32 = 1.0e-12                 # [kgC m^-2]
+c_reg_f64 = 1.0e-24                 # [kgC m^-2]
+demand_reg_f32 = 1.0e-15            # [kgN m^-2 s^-1]
+demand_reg_f64 = 1.0e-30            # [kgN m^-2 s^-1]
+citardauq_rate_mult = 0.001         # [-]
+extra_min_km_mult = 0.0001          # [-]
+internal_ret_smooth = 0.002         # [-]
 
 [nitrogen.closed_boreal_som]
 # Stoichiometric SOM mineralization & root N uptake (Parton CENTURY / Thornton CLM-CN / Manzoni 2008)
