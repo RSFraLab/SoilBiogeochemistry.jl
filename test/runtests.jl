@@ -1949,4 +1949,223 @@ DisorderedKinetics.labels(::_TestCustomModel) = ["fast", "slow"]
             @test isapprox(rh_eq, r_eq; rtol = 1.0e-14)
         end
     end
+
+    @testset "Stoichiometric soil C:N mineralization, immobilization, OffsetArrays, AD & 1D permafrost" begin
+        ref_p = load_soil_reference_params()
+        @test haskey(ref_p, "nitrogen")
+        @test haskey(ref_p["nitrogen"], "closed_boreal_som")
+        @test haskey(ref_p["nitrogen"], "open_permafrost_thaw")
+
+        # Validation and precision contracts
+        @test_throws MethodError SoilNitrogenParameters(12, 45, 1, 1, 1, 0, 0, 0, 1, 1)
+        @test_throws MethodError SoilNitrogenParameters(12.0, 45.0f0, 1e-3, 1e-9, 1e-3, 0.0, 0.0, 0.0, 0.3, 86400.0)
+        @test_throws ArgumentError SoilNitrogenParameters(; cn_som_target = 0.0, plant_uptake_vmax_s = 1.0e-9)
+        @test_throws ArgumentError SoilNitrogenParameters(; cn_som_target = 12.0, plant_uptake_vmax_s = -1.0e-9)
+        @test_throws ArgumentError SoilNitrogenState(Float64[], Float64[])
+        @test_throws ArgumentError SoilNitrogenState([-0.1], [0.01])
+        @test_throws DimensionMismatch SoilNitrogenState([0.1, 0.2], [0.01])
+
+        # OffsetArrays & SubArray axis preservation on root_uptake_weights and SoilNitrogenState
+        dz_raw = [0.10, 0.15, 0.25, 0.50, 1.00]
+        dz_off = OffsetArray(dz_raw, -2:2)
+        w_off = @inferred root_uptake_weights(dz_off, 0.25)
+        @test axes(w_off) == axes(dz_off)
+        @test isapprox(sum(w_off), 1.0; atol = 1.0e-15)
+        w_view = @inferred root_uptake_weights(@view(dz_raw[1:4]), 0.25)
+        @test length(w_view) == 4 && isapprox(sum(w_view), 1.0; atol = 1.0e-15)
+
+        n_off = SoilNitrogenState(OffsetArray([0.5, 0.3], 0:1), OffsetArray([0.002, 0.001], 0:1))
+        @test axes(n_off.n_org) == (0:1,)
+        @test isapprox(total_soil_nitrogen(n_off), 0.803; atol = 1.0e-15)
+
+        sec_yr = 31557600.0
+        dt_day = 86400.0
+
+        # Multi-precision (Float32, Float64, BigFloat) 0D & 1D exact C and N conservation
+        for FT in (Float32, Float64, BigFloat)
+            atol_m = FT === Float32 ? FT(1.0f-6) : (FT === Float64 ? 1.0e-14 : BigFloat("1e-65"))
+            s_yr = FT(31557600)
+            np = SoilNitrogenParameters(;
+                cn_som_target = FT(12),
+                cn_litter_default = FT(48),
+                immob_km_kg_m2 = FT(4) / FT(10000),
+                plant_uptake_vmax_s = FT(95) / (FT(1000) * s_yr),
+                plant_uptake_km_kg_m2 = FT(12) / FT(10000),
+                leach_rate_s = FT(15) / (FT(100) * s_yr),
+                denit_rate_s = FT(3) / (FT(100) * s_yr),
+                bnf_n_dep_flux_s = FT(4) / (FT(10000) * s_yr),
+                root_uptake_efolding_m = FT(3) / FT(10),
+                humification_tau_s = FT(2592000),
+            )
+            env0 = SoilEnvironment(;
+                t_soil = FT(28515) / FT(100),
+                t_air = FT(28615) / FT(100),
+                theta_liq = FT(28) / FT(100),
+                theta_ice = zero(FT),
+                theta_sat = FT(45) / FT(100),
+                theta_fc = FT(32) / FT(100),
+                theta_wilt = FT(9) / FT(100),
+                psi_mpa = -FT(4) / FT(100),
+                precip_rate = one(FT),
+                o2_scalar = FT(95) / FT(100),
+            )
+            dk0 = pnas_disordered_soil_model(FT; n_nodes = 12)
+            lit_c = FT(45) / (FT(100) * s_yr)
+            c_ss = steady_state_carbon(dk0, env0, lit_c)
+            n_st0 = init_soil_nitrogen_state(dk0, c_ss, np; initial_n_min_total = FT(5) / FT(100))
+            dt_t = FT(86400) * FT(30)
+
+            c_nx, n_nx, rh_m, cl_m, nf = step_soil_cn(
+                dk0, c_ss, n_st0, env0, np, lit_c, dt_t;
+                c_root_kgc_m2 = FT(35) / FT(100),
+            )
+            @test iszero(cl_m)
+            @test abs((sum(c_nx) - sum(c_ss)) - (lit_c - rh_m) * dt_t) <= atol_m * max(one(FT), sum(c_ss))
+            dn_rhs = (nf.litter_n_flux_s + nf.external_n_input_s - nf.plant_uptake_s -
+                nf.mineral_leaching_s - nf.organic_leaching_s - nf.denitrification_s) * dt_t
+            @test abs((total_soil_nitrogen(n_nx) - total_soil_nitrogen(n_st0)) - dn_rhs) <= atol_m
+            @test abs(nf.net_mineralization_s - (nf.gross_mineralization_s - nf.immobilization_s)) <= atol_m
+            # At carbon steady state (rh_m == lit_c) with N_min >> K_m, net mineralization matches litter N input
+            n_rep = init_soil_nitrogen_state(dk0, c_ss, np; initial_n_min_total = one(FT))
+            _, _, _, _, nf_eq = step_soil_cn(dk0, c_ss, n_rep, env0, np, lit_c, FT(60); c_root_kgc_m2 = zero(FT))
+            @test isapprox(nf_eq.net_mineralization_s, nf_eq.litter_n_flux_s; rtol = FT === Float32 ? 2.0f-3 : 2.0e-3)
+
+            # 1D column with :free_drainage bottom boundary conserves both C (with DOC leaching) and N (with DON + mineral leaching)
+            dz_1d = FT[FT(1)/FT(10), FT(2)/FT(10), FT(3)/FT(10), FT(6)/FT(10), FT(8)/FT(10)]
+            col_fd = pnas_vertical_soil_column(
+                FT; dz = dz_1d, n_nodes = 10, v_mm_yr = FT(2), bottom_boundary = :free_drainage,
+            )
+            le_1d = fill(env0, length(dz_1d))
+            c_mat0 = steady_state_column(col_fd, le_1d, lit_c)
+            n_1d0 = init_soil_nitrogen_state(col_fd, c_mat0, np; initial_n_min_total = FT(4) / FT(1000))
+            c_mat1, n_1d1, rh_1d, cl_1d, nf_1d = step_soil_cn(
+                col_fd, c_mat0, n_1d0, le_1d, np, lit_c, dt_t;
+                c_root_kgc_m2 = FT(3) / FT(10),
+                plant_n_demand_s = FT(8) / (FT(1000) * s_yr),
+            )
+            @test cl_1d > zero(FT)
+            @test nf_1d.organic_leaching_s > zero(FT)
+            @test abs((sum(c_mat1) - sum(c_mat0)) - (lit_c - rh_1d - cl_1d) * dt_t) <= atol_m * max(one(FT), sum(c_mat0))
+            dn_1d_rhs = (nf_1d.litter_n_flux_s + nf_1d.external_n_input_s - nf_1d.plant_uptake_s -
+                nf_1d.mineral_leaching_s - nf_1d.organic_leaching_s - nf_1d.denitrification_s) * dt_t
+            @test abs((total_soil_nitrogen(n_1d1) - total_soil_nitrogen(n_1d0)) - dn_1d_rhs) <= atol_m
+        end
+
+        # Boreal permafrost +4 K warming comparison: un-gated 1D DisorderedKinetics releases
+        # substantially more deep (>0.5 m) mineral N than Koven-gated CLM6, while shallow roots
+        # under open thaw drainage capture a much smaller share of total mineralized N.
+        dz_b = vcat(fill(0.10, 5), fill(0.30, 5))
+        col_dk_bor = pnas_vertical_soil_column(Float64; dz = dz_b, n_nodes = 20)
+        clm_base = century_3pool_cascade(
+            Float64;
+            sand = 0.45, clay = 0.18, base_rates_yr = [7.3, 0.2, 0.0045],
+            input_fractions = [0.60, 0.40, 0.0],
+            seconds_per_year = sec_yr,
+            modifier = MultiplicativeModifier(
+                GatedTempScalar(Q10TempScalar(1.5, 293.15, 273.15, 1.5), pnas_freezing_gate(Float64)),
+                NoMoistureScalar(), NoOxygenScalar(),
+            ),
+        )
+        col_clm_kov = VerticalSoilColumn(;
+            base = clm_base, dz = dz_b, diffusivity = 1.0e-4 / sec_yr,
+            input_weights = surface_and_root_input_weights(dz_b), depth_efolding = 0.50,
+        )
+        le_cold = [
+            SoilEnvironment(;
+                t_soil = 275.65 - 3.5 * (col_dk_bor.zc[l] / 2.0),
+                t_air = 276.15,
+                theta_liq = col_dk_bor.zc[l] < 0.7 ? 0.26 : 0.08,
+                theta_ice = col_dk_bor.zc[l] < 0.7 ? 0.04 : 0.24,
+                theta_sat = 0.46, theta_fc = 0.32, theta_wilt = 0.08, psi_mpa = -0.05,
+            ) for l in eachindex(dz_b)
+        ]
+        le_warm = [
+            SoilEnvironment(;
+                t_soil = e.t_soil + 4.0, t_air = e.t_air + 4.0,
+                theta_liq = 0.28, theta_ice = 0.02,
+                theta_sat = e.theta_sat, theta_fc = e.theta_fc, theta_wilt = e.theta_wilt, psi_mpa = -0.04,
+            ) for e in le_cold
+        ]
+        lit_bor = 0.24 / sec_yr
+        c0_dk = steady_state_column(col_dk_bor, le_cold, lit_bor)
+        c0_clm = steady_state_column(col_clm_kov, le_cold, lit_bor)
+
+        np_closed = SoilNitrogenParameters(;
+            cn_som_target = 12.0, cn_litter_default = 48.0,
+            plant_uptake_vmax_s = 0.16 / sec_yr, leach_rate_s = 0.04 / sec_yr,
+            denit_rate_s = 0.01 / sec_yr, bnf_n_dep_flux_s = 0.00035 / sec_yr,
+            root_uptake_efolding_m = 0.35,
+        )
+        np_open = SoilNitrogenParameters(;
+            cn_som_target = 12.0, cn_litter_default = 48.0,
+            plant_uptake_vmax_s = 0.05 / sec_yr, leach_rate_s = 0.95 / sec_yr,
+            denit_rate_s = 0.08 / sec_yr, bnf_n_dep_flux_s = 0.00035 / sec_yr,
+            root_uptake_efolding_m = 0.20,
+        )
+
+        _, _, rh_dk_w, _, nf_dk_closed = step_soil_cn(
+            col_dk_bor, c0_dk, init_soil_nitrogen_state(col_dk_bor, c0_dk, np_closed; initial_n_min_total = 0.0),
+            le_warm, np_closed, lit_bor, 90 * dt_day; c_root_kgc_m2 = 0.28,
+        )
+        _, _, _, _, nf_dk_open = step_soil_cn(
+            col_dk_bor, c0_dk, init_soil_nitrogen_state(col_dk_bor, c0_dk, np_open; initial_n_min_total = 0.0),
+            le_warm, np_open, lit_bor, 90 * dt_day; c_root_kgc_m2 = 0.28, runoff_scale = 2.0,
+        )
+        _, _, rh_clm_w, _, nf_clm_closed = step_soil_cn(
+            col_clm_kov, c0_clm, init_soil_nitrogen_state(col_clm_kov, c0_clm, np_closed; initial_n_min_total = 0.0),
+            le_warm, np_closed, lit_bor, 90 * dt_day; c_root_kgc_m2 = 0.28,
+        )
+        @test rh_dk_w > lit_bor
+        @test nf_dk_closed.net_mineralization_s > lit_bor / 48.0
+        @test nf_dk_closed.deep_net_mineralization_s > 2.0 * nf_clm_closed.deep_net_mineralization_s
+        @test nf_dk_closed.plant_uptake_s > 1.35 * nf_dk_open.plant_uptake_s
+        @test nf_dk_open.mineral_leaching_s > 5.0 * nf_dk_closed.mineral_leaching_s
+
+        # 1D vertical mesh-refinement invariance under uniform volumetric stocks & uniform roots
+        col_1l = VerticalSoilColumn(; base = clm_base, dz = [1.0], diffusivity = 0.0, input_weights = [1.0])
+        col_4l = VerticalSoilColumn(; base = clm_base, dz = fill(0.25, 4), diffusivity = 0.0, input_weights = fill(0.25, 4))
+        np_unif = SoilNitrogenParameters(; cn_som_target = 12.0, plant_uptake_vmax_s = 0.12 / sec_yr, root_uptake_efolding_m = 1.0e8)
+        c_1l = reshape([0.8, 4.0, 12.0], 3, 1)
+        c_4l = repeat(0.25 .* [0.8, 4.0, 12.0], 1, 4)
+        _, _, _, _, nf_m1 = step_soil_cn(col_1l, c_1l, init_soil_nitrogen_state(col_1l, c_1l, np_unif), le_warm[1], np_unif, lit_bor, 30 * dt_day; c_root_kgc_m2 = 0.30)
+        _, _, _, _, nf_m4 = step_soil_cn(col_4l, c_4l, init_soil_nitrogen_state(col_4l, c_4l, np_unif), fill(le_warm[1], 4), np_unif, lit_bor, 30 * dt_day; c_root_kgc_m2 = 0.30)
+        @test isapprox(nf_m1.plant_uptake_s, nf_m4.plant_uptake_s; rtol = 1.0e-7)
+        @test isapprox(nf_m1.net_mineralization_s, nf_m4.net_mineralization_s; rtol = 1.0e-12)
+
+        # Zero-state & ForwardDiff gradient/Hessian smoothness (zero NaN tangents)
+        c_zero = zeros(Float64, size(c0_dk))
+        n_zero = SoilNitrogenState(zeros(Float64, length(dz_b)), zeros(Float64, length(dz_b)))
+        cz1, nz1, rhz, _, nfz = step_soil_cn(col_dk_bor, c_zero, n_zero, le_cold, np_closed, 0.0, dt_day)
+        @test all(iszero, cz1) && iszero(rhz) && iszero(nfz.plant_uptake_s) && all(isfinite, nz1.n_min)
+
+        ad_fn = function (x)
+            T = eltype(x)
+            dt_x = x[1]
+            c_rt = x[2]
+            np_t = SoilNitrogenParameters(;
+                cn_som_target = T(12.0), cn_litter_default = T(48.0),
+                immob_km_kg_m2 = T(0.0004), plant_uptake_vmax_s = T(0.10 / sec_yr),
+                plant_uptake_km_kg_m2 = T(0.0012), leach_rate_s = T(0.15 / sec_yr),
+                denit_rate_s = T(0.02 / sec_yr), bnf_n_dep_flux_s = T(0.00035 / sec_yr),
+                root_uptake_efolding_m = T(0.28), humification_tau_s = T(2592000.0),
+            )
+            le_t = [
+                SoilEnvironment(;
+                    t_soil = T(e.t_soil) + dt_x, t_air = T(e.t_air) + dt_x,
+                    theta_liq = T(0.25), theta_ice = T(0.05),
+                    theta_sat = T(0.46), theta_fc = T(0.32), theta_wilt = T(0.08), psi_mpa = T(-0.04),
+                ) for e in le_cold
+            ]
+            n0_t = init_soil_nitrogen_state(col_dk_bor, T.(c0_dk), np_t; initial_n_min_total = T(0.002))
+            _, _, _, _, nf_t = step_soil_cn(
+                col_dk_bor, T.(c0_dk), n0_t, le_t, np_t, T(lit_bor), T(10 * dt_day);
+                c_root_kgc_m2 = c_rt,
+            )
+            return nf_t.plant_uptake_s * T(sec_yr)
+        end
+        g_ad = ForwardDiff.gradient(ad_fn, [2.0, 0.30])
+        H_ad = ForwardDiff.hessian(ad_fn, [2.0, 0.30])
+        @test all(isfinite, g_ad) && g_ad[1] > 0.0 && g_ad[2] > 0.0
+        @test all(isfinite, H_ad)
+    end
 end

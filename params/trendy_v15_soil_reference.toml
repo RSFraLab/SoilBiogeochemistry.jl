@@ -383,3 +383,30 @@ d_cm2_yr = 3.152289835720066        # [cm^2 yr^-1]
 v_mm_yr = 1.4335533897789736        # [mm yr^-1] (site-effective downward advection velocity)
 root_fraction = 0.25                # [-]
 root_efolding_m = 1.0               # [m] (Blodgett deep-root e-folding depth)
+
+
+[nitrogen.closed_boreal_som]
+# Stoichiometric SOM mineralization & root N uptake (Parton CENTURY / Thornton CLM-CN / Manzoni 2008)
+cn_som_target = 12.0                # [kgC kgN^-1] (microbially stabilized SOM C:N)
+cn_litter_default = 48.0            # [kgC kgN^-1] (senesced foliar + root + wood litter blend)
+immob_km_kg_m2 = 0.0004             # [kgN m^-2] (0.4 gN m^-2 microbial immobilization half-sat)
+plant_uptake_vmax_yr = 0.095        # [kgN kgC_root^-1 yr^-1] (specific fine-root N uptake capacity)
+plant_uptake_km_kg_m2 = 0.0012      # [kgN m^-2] (1.2 gN m^-2 root N uptake half-sat)
+leach_rate_yr = 0.05                # [yr^-1] (tight boreal recycling Mineral-N drainage loss)
+denit_rate_yr = 0.015               # [yr^-1] (gaseous denitrification rate)
+bnf_n_dep_flux_kgn_m2_yr = 0.00035  # [kgN m^-2 yr^-1] (0.35 gN m^-2 yr^-1 boreal BNF + N deposition)
+root_uptake_efolding_m = 0.32       # [m] (root N-foraging depth scale)
+humification_tau_days = 30.0        # [d] (SOM C:N homeostatic relaxation scale)
+
+[nitrogen.open_permafrost_thaw]
+# Boreal Cryosol active-layer thaw regime with shallow rooting (z_root = 0.22 m) and suprapermafrost drainage
+cn_som_target = 12.5                # [kgC kgN^-1]
+cn_litter_default = 52.0            # [kgC kgN^-1]
+immob_km_kg_m2 = 0.0004             # [kgN m^-2]
+plant_uptake_vmax_yr = 0.075        # [kgN kgC_root^-1 yr^-1]
+plant_uptake_km_kg_m2 = 0.0015      # [kgN m^-2]
+leach_rate_yr = 0.85                # [yr^-1] (suprapermafrost lateral runoff N export below shallow roots)
+denit_rate_yr = 0.08                # [yr^-1] (waterlogged thaw-front denitrification)
+bnf_n_dep_flux_kgn_m2_yr = 0.00030  # [kgN m^-2 yr^-1]
+root_uptake_efolding_m = 0.22       # [m] (shallow subarctic black-spruce rooting horizon)
+humification_tau_days = 30.0        # [d]

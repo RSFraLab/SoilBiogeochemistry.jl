@@ -62,6 +62,10 @@ export VerticalSoilColumn, nlayers, layer_depth_factors, surface_and_root_input_
     steady_state_column, step_soil_column!, step_soil_column, exact_step_soil_column,
     periodic_steady_state_column, column_profile_diagnostics
 
+export SoilNitrogenParameters, SoilNitrogenState, SoilNitrogenFluxes,
+    total_organic_nitrogen, total_mineral_nitrogen, total_soil_nitrogen,
+    root_uptake_weights, init_soil_nitrogen_state, step_soil_cn
+
 export DisorderedSoilModel, pnas_dk_model, pnas_disordered_soil_model,
     pnas_vertical_soil_column, to_disordered_kinetics_model, to_disordered_kinetics_column
 
@@ -91,6 +95,7 @@ include("moisture_oxygen_scalars.jl")
 include("compartmental_cascade.jl")
 include("damm_nonlinear.jl")
 include("vertical_column.jl")
+include("nitrogen_mineralization.jl")
 
 """
     DisorderedSoilModel(dk_model; temperature_gate=nothing, moisture=NoMoistureScalar(),
